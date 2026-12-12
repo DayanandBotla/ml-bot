@@ -91,6 +91,8 @@ def test_execution_discipline_breakeven_trail_and_kill_switch():
             breakeven_trigger_pct=0.008,
             trail_step_pct=0.004,
             slippage_and_cost_pct=0.0,
+            brokerage_per_order_inr=0.0,
+            statutory_cost_pct=0.0,
             sl_modify_min_interval_sec=0.0,
             max_consecutive_losses=2,
             cooldown_seconds_after_loss=600,

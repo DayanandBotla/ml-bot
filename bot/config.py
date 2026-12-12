@@ -61,6 +61,8 @@ class BotConfig:
     breakeven_trigger_pct: float = field(default_factory=lambda: float(os.getenv("BREAKEVEN_TRIGGER_PCT", "0.0025")))
     trail_step_pct: float = field(default_factory=lambda: float(os.getenv("TRAIL_STEP_PCT", "0.0015")))
     slippage_and_cost_pct: float = field(default_factory=lambda: float(os.getenv("SLIPPAGE_AND_COST_PCT", "0.0005")))
+    brokerage_per_order_inr: float = field(default_factory=lambda: float(os.getenv("BROKERAGE_PER_ORDER_INR", "20.0")))
+    statutory_cost_pct: float = field(default_factory=lambda: float(os.getenv("STATUTORY_COST_PCT", "0.0003")))
     sl_modify_min_interval_sec: float = 2.0  # Rate-limit protection on Sahi modify_order
 
     # Daily Discipline Guardrails
@@ -101,6 +103,9 @@ class BotConfig:
             "target_pct": round(self.target_pct, 5),
             "breakeven_trigger_pct": round(self.breakeven_trigger_pct, 5),
             "trail_step_pct": round(self.trail_step_pct, 5),
+            "slippage_and_cost_pct": round(self.slippage_and_cost_pct, 5),
+            "brokerage_per_order_inr": round(self.brokerage_per_order_inr, 2),
+            "statutory_cost_pct": round(self.statutory_cost_pct, 5),
             "max_trades_per_day": self.max_trades_per_day,
             "max_daily_loss_inr": round(self.max_daily_loss_inr, 2),
             "max_consecutive_losses": self.max_consecutive_losses,

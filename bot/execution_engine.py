@@ -5,12 +5,12 @@ import csv
 import logging
 import time
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import date, datetime
 from enum import Enum
 from pathlib import Path
 from typing import Callable, Optional
 
-from bot.config import BotConfig
+from bot.config import BotConfig, now_ist
 from bot.sahi_broker import BrokerAdapter, PaperBrokerAdapter, from_paise, to_paise
 
 log = logging.getLogger("execution")
@@ -44,12 +44,14 @@ class Position:
 
 @dataclass
 class DailyStats:
+    trading_day: date = field(default_factory=lambda: now_ist().date())
     realized_pnl: float = 0.0
     trades_taken: int = 0
     wins: int = 0
     losses: int = 0
     consecutive_losses: int = 0
     last_loss_time: Optional[datetime] = None
+    last_loss_side: Optional[str] = None
     trade_log: list[dict] = field(default_factory=list)
 
     @property
@@ -95,16 +97,26 @@ class ExecutionEngine:
     def _snap(self, price_inr: float) -> float:
         return from_paise(to_paise(price_inr, self.cfg.tick_size_inr))
 
-    def _append_journal_csv(self, record: dict) -> None:
+    def _append_journal_csv(self, record: dict, event_ts: datetime) -> None:
         logs_dir = Path(self.cfg.logs_dir)
         logs_dir.mkdir(parents=True, exist_ok=True)
-        path = logs_dir / f"trades_{datetime.now().strftime('%Y-%m-%d')}.csv"
+        prefix = "trades" if self.cfg.mode == "LIVE" else f"{self.cfg.mode.lower()}_trades"
+        path = logs_dir / f"{prefix}_{event_ts.strftime('%Y-%m-%d')}.csv"
         file_exists = path.exists()
         with path.open("a", newline="", encoding="utf-8") as f:
             writer = csv.DictWriter(f, fieldnames=list(record.keys()))
             if not file_exists:
                 writer.writeheader()
             writer.writerow(record)
+
+    def _rollover_if_new_day(self, now: datetime) -> None:
+        if self.state != BotState.IN_POSITION and now.date() != self.stats.trading_day:
+            self.stats = DailyStats(trading_day=now.date())
+            self._emit("INFO", f"New trading day {now.date().isoformat()} -> DailyStats reset.")
+
+    def _compute_fees_inr(self, entry_price: float, exit_price: float, qty: int) -> float:
+        turnover = (entry_price + exit_price) * qty
+        return round((2.0 * self.cfg.brokerage_per_order_inr) + (turnover * self.cfg.statutory_cost_pct), 2)
 
     def _can_open_trade(self, now: datetime, side: str, prob: float) -> tuple[bool, str]:
         if self.state != BotState.FLAT:
@@ -134,6 +146,12 @@ class ExecutionEngine:
     async def arm(self) -> str:
         async with self._lock:
             if self.state == BotState.PAUSED:
+                if self.stats.realized_pnl <= -self.cfg.max_daily_loss_inr:
+                    self._emit(
+                        "WARN",
+                        f"Cannot ARM: daily loss limit ({self.stats.realized_pnl:.2f} <= -{self.cfg.max_daily_loss_inr:.0f} INR) reached.",
+                    )
+                    return self.state.value
                 self.state = BotState.FLAT
                 self._emit("INFO", "Bot ARMED -> Ready for disciplined ML signals.")
             return self.state.value
@@ -146,7 +164,7 @@ class ExecutionEngine:
             return self.state.value
 
     async def trigger_kill_switch(self, now: Optional[datetime] = None) -> str:
-        ts = now or datetime.now()
+        ts = now or now_ist()
         async with self._lock:
             if self.position is not None:
                 await self._close_position(self.last_ltp or self.position.entry_price, ts, reason="MANUAL_KILL_SWITCH")
@@ -159,31 +177,70 @@ class ExecutionEngine:
             if self.state == BotState.KILL_SWITCH and self.position is None:
                 self.stats.consecutive_losses = 0
                 self.stats.last_loss_time = None
+                self.stats.last_loss_side = None
                 self.state = BotState.PAUSED
                 self._emit("WARN", "Kill switch reset -> Bot placed in PAUSED state. Arm manually when ready.")
             return self.state.value
 
-    async def on_signal(self, side: str, prob: float, now: datetime) -> bool:
+    async def reconcile_broker_state(self) -> None:
+        """Reconcile in-memory state against live broker positions and orders (startup / WS reconnect)."""
         async with self._lock:
+            if not self.broker.is_live:
+                return
+            try:
+                open_positions = await self.broker.get_open_positions()
+            except Exception as exc:
+                self._emit("WARN", f"Broker position reconciliation error: {exc}")
+                return
+
+            if self.state != BotState.IN_POSITION and open_positions:
+                syms = ", ".join(f"{p.get('symbol')}:{p.get('net_qty')}" for p in open_positions)
+                self.state = BotState.KILL_SWITCH
+                self._emit(
+                    "ERROR",
+                    f"UNTRACKED BROKER POSITION DETECTED ({syms}) -> KILL SWITCH ACTIVATED. Reconcile manually!",
+                )
+                return
+
+            if self.state == BotState.IN_POSITION and self.position is not None:
+                try:
+                    st = await self.broker.get_order_status(self.position.sl_order_id)
+                except Exception as exc:
+                    self._emit("WARN", f"SL order reconciliation error: {exc}")
+                    return
+                if st and st.get("status") in ("COMPLETED", "COMPLETE", "TRADED", "FILLED"):
+                    exit_px = float(st.get("avg_price_inr") or self.position.sl_price)
+                    await self._close_position(
+                        exit_px, now_ist(), reason="BROKER_SL_FILLED", sl_already_triggered=True
+                    )
+
+    async def on_signal(self, side: str, prob: float, now: datetime, qty_override: Optional[int] = None) -> bool:
+        async with self._lock:
+            self._rollover_if_new_day(now)
             allowed, reason = self._can_open_trade(now, side, prob)
             if not allowed:
                 self._emit("INFO", f"Signal SKIPPED ({side} {prob:.1%}): {reason}")
                 return False
 
+            order_qty = qty_override if qty_override and qty_override > 0 else self.cfg.qty
             try:
-                entry_oid, fill_price = await self.broker.place_market_order(
+                fill = await self.broker.place_market_order_verified(
                     exchange_segment=self.cfg.exchange_segment,
                     symbol=self.cfg.symbol,
                     side=side,
-                    qty=self.cfg.qty,
+                    qty=order_qty,
                     product=self.cfg.product,
                 )
             except Exception as exc:
                 self._emit("ERROR", f"Entry order FAILED: {exc}")
                 return False
 
-            if fill_price <= 0:
-                self._emit("ERROR", f"Invalid fill price ({fill_price}) for order {entry_oid}. Aborting.")
+            entry_oid = fill.order_id
+            fill_price = fill.fill_price_inr
+            filled_qty = fill.filled_qty
+
+            if fill_price <= 0 or filled_qty <= 0:
+                self._emit("ERROR", f"Invalid fill ({fill_price} / qty={filled_qty}) for order {entry_oid}. Aborting.")
                 return False
 
             if side == "LONG":
@@ -200,19 +257,19 @@ class ExecutionEngine:
                     exchange_segment=self.cfg.exchange_segment,
                     symbol=self.cfg.symbol,
                     side=exit_side,
-                    qty=self.cfg.qty,
+                    qty=filled_qty,
                     trigger_price_inr=sl_price,
                     product=self.cfg.product,
                     tick_size_inr=self.cfg.tick_size_inr,
                 )
             except Exception as exc:
-                self._emit("ERROR", f"CRITICAL: Broker SL failed ({exc}). Executing EMERGENCY EXIT!")
+                self._emit("ERROR", f"CRITICAL: Broker SL failed ({exc}). Executing EMERGENCY EXIT for x{filled_qty}!")
                 try:
-                    await self.broker.place_market_order(
+                    await self.broker.place_market_order_verified(
                         exchange_segment=self.cfg.exchange_segment,
                         symbol=self.cfg.symbol,
                         side=exit_side,
-                        qty=self.cfg.qty,
+                        qty=filled_qty,
                         product=self.cfg.product,
                     )
                 except Exception as exit_err:
@@ -224,7 +281,7 @@ class ExecutionEngine:
                 exchange_segment=self.cfg.exchange_segment,
                 symbol=self.cfg.symbol,
                 side=side,
-                qty=self.cfg.qty,
+                qty=filled_qty,
                 entry_price=fill_price,
                 sl_price=sl_price,
                 target_price=target_price,
@@ -239,7 +296,7 @@ class ExecutionEngine:
             self.stats.trades_taken += 1
             self._emit(
                 "INFO",
-                f"OPENED {side} {self.cfg.symbol} x{self.cfg.qty} @ {fill_price:.2f} | SL={sl_price:.2f} | TGT={target_price:.2f} | ML={prob:.1%}",
+                f"OPENED {side} {self.cfg.symbol} x{filled_qty} @ {fill_price:.2f} | SL={sl_price:.2f} | TGT={target_price:.2f} | ML={prob:.1%}",
             )
             return True
 
@@ -250,10 +307,24 @@ class ExecutionEngine:
                 return
             oid = str(order.get("order_id", ""))
             status = str(order.get("status", "")).upper()
-            if oid == pos.sl_order_id and status in ("COMPLETED", "COMPLETE", "TRADED", "FILLED"):
+            if oid != pos.sl_order_id:
+                return
+            if status in ("COMPLETED", "COMPLETE", "TRADED", "FILLED"):
                 avg_paise = order.get("average_price") or order.get("avg_price") or 0
                 exit_px = from_paise(avg_paise) if avg_paise else pos.sl_price
-                await self._close_position(exit_px, datetime.now(), reason="BROKER_SL_FILLED", sl_already_triggered=True)
+                await self._close_position(exit_px, now_ist(), reason="BROKER_SL_FILLED", sl_already_triggered=True)
+            elif status in ("REJECTED", "CANCELLED"):
+                self._emit("ERROR", f"CRITICAL: Broker SL order {oid} became {status}! Executing EMERGENCY EXIT!")
+                await self._close_position(
+                    self.last_ltp or pos.entry_price,
+                    now_ist(),
+                    reason=f"BROKER_SL_{status}_EXIT",
+                    sl_already_triggered=False,
+                    cancel_sl=False,
+                )
+                self.state = BotState.KILL_SWITCH
+            elif status in ("OPENPARTIAL", "PARTIALFILLED"):
+                self._emit("WARN", f"Broker SL order {oid} partial update: status={status} filled={order.get('filled_qty')}")
 
     async def on_tick(self, ltp: float, now: datetime) -> None:
         self.last_ltp = float(ltp)
@@ -261,6 +332,7 @@ class ExecutionEngine:
             self.broker.update_ltp(self.cfg.symbol, self.last_ltp)
 
         async with self._lock:
+            self._rollover_if_new_day(now)
             pos = self.position
             if self.state != BotState.IN_POSITION or pos is None:
                 return
@@ -279,6 +351,12 @@ class ExecutionEngine:
                     await self._close_position(ltp, now, reason="TARGET_HIT")
                     return
                 if ltp <= pos.sl_price:
+                    if self.broker.is_live:
+                        st = await self.broker.get_order_status(pos.sl_order_id)
+                        if st and st.get("status") in ("COMPLETED", "COMPLETE", "TRADED", "FILLED"):
+                            exit_px = float(st.get("avg_price_inr") or pos.sl_price)
+                            await self._close_position(exit_px, now, reason="BROKER_SL_FILLED", sl_already_triggered=True)
+                        return
                     await self._close_position(ltp, now, reason="SL_HIT", sl_already_triggered=True)
                     return
 
@@ -286,8 +364,8 @@ class ExecutionEngine:
                 if not pos.breakeven_locked and gain_pct >= self.cfg.breakeven_trigger_pct:
                     new_sl = self._snap(pos.entry_price * (1.0 + self.cfg.slippage_and_cost_pct))
                     if new_sl > pos.sl_price:
-                        await self._safe_modify_sl(pos, new_sl, now_mono, tag="BREAKEVEN_LOCK")
-                        pos.breakeven_locked = True
+                        if await self._safe_modify_sl(pos, new_sl, now_mono, tag="BREAKEVEN_LOCK"):
+                            pos.breakeven_locked = True
                 elif pos.breakeven_locked:
                     trail_sl = self._snap(pos.highest_seen * (1.0 - self.cfg.trail_step_pct))
                     if trail_sl > pos.sl_price and (now_mono - pos.last_sl_modify_monotonic) >= self.cfg.sl_modify_min_interval_sec:
@@ -298,6 +376,12 @@ class ExecutionEngine:
                     await self._close_position(ltp, now, reason="TARGET_HIT")
                     return
                 if ltp >= pos.sl_price:
+                    if self.broker.is_live:
+                        st = await self.broker.get_order_status(pos.sl_order_id)
+                        if st and st.get("status") in ("COMPLETED", "COMPLETE", "TRADED", "FILLED"):
+                            exit_px = float(st.get("avg_price_inr") or pos.sl_price)
+                            await self._close_position(exit_px, now, reason="BROKER_SL_FILLED", sl_already_triggered=True)
+                        return
                     await self._close_position(ltp, now, reason="SL_HIT", sl_already_triggered=True)
                     return
 
@@ -305,54 +389,81 @@ class ExecutionEngine:
                 if not pos.breakeven_locked and gain_pct >= self.cfg.breakeven_trigger_pct:
                     new_sl = self._snap(pos.entry_price * (1.0 - self.cfg.slippage_and_cost_pct))
                     if new_sl < pos.sl_price:
-                        await self._safe_modify_sl(pos, new_sl, now_mono, tag="BREAKEVEN_LOCK")
-                        pos.breakeven_locked = True
+                        if await self._safe_modify_sl(pos, new_sl, now_mono, tag="BREAKEVEN_LOCK"):
+                            pos.breakeven_locked = True
                 elif pos.breakeven_locked:
                     trail_sl = self._snap(pos.lowest_seen * (1.0 + self.cfg.trail_step_pct))
                     if trail_sl < pos.sl_price and (now_mono - pos.last_sl_modify_monotonic) >= self.cfg.sl_modify_min_interval_sec:
                         await self._safe_modify_sl(pos, trail_sl, now_mono, tag="TRAIL_SL")
 
-    async def _safe_modify_sl(self, pos: Position, new_sl: float, now_mono: float, tag: str) -> None:
+    async def _safe_modify_sl(self, pos: Position, new_sl: float, now_mono: float, tag: str) -> bool:
         try:
             await self.broker.modify_sl_order(pos.sl_order_id, new_sl, self.cfg.tick_size_inr)
             pos.sl_price = new_sl
             pos.last_sl_modify_monotonic = now_mono
             self._emit("INFO", f"{tag}: {pos.symbol} SL updated -> {new_sl:.2f}")
+            return True
         except Exception as exc:
             self._emit("WARN", f"SL modify skipped/failed ({exc}); existing SL {pos.sl_price:.2f} remains active.")
+            return False
 
     async def _close_position(
-        self, exit_price: float, now: datetime, reason: str, sl_already_triggered: bool = False
+        self,
+        exit_price: float,
+        now: datetime,
+        reason: str,
+        sl_already_triggered: bool = False,
+        cancel_sl: bool = True,
     ) -> None:
         pos = self.position
         if pos is None:
             return
 
         exit_side = "SHORT" if pos.side == "LONG" else "LONG"
-        if not sl_already_triggered:
+        place_exit_order = not sl_already_triggered
+
+        if not sl_already_triggered and cancel_sl:
             try:
                 await self.broker.cancel_order(pos.sl_order_id)
             except Exception as exc:
-                self._emit("WARN", f"Cancel SL warning ({exc}) — proceeding with market exit.")
+                self._emit("WARN", f"Cancel SL warning ({exc}) — checking broker SL order state.")
+                if self.broker.is_live:
+                    try:
+                        st = await self.broker.get_order_status(pos.sl_order_id)
+                        if st and st.get("status") in ("COMPLETED", "COMPLETE", "TRADED", "FILLED"):
+                            exit_price = float(st.get("avg_price_inr") or pos.sl_price)
+                            reason = "BROKER_SL_FILLED"
+                            place_exit_order = False
+                    except Exception as st_exc:
+                        self._emit("ERROR", f"SL status check failed ({st_exc}); aborting blind exit -> KILL SWITCH.")
+                        self.state = BotState.KILL_SWITCH
+                        return
+
+        if place_exit_order:
             try:
-                _, actual_exit = await self.broker.place_market_order(
+                fill = await self.broker.place_market_order_verified(
                     exchange_segment=pos.exchange_segment,
                     symbol=pos.symbol,
                     side=exit_side,
                     qty=pos.qty,
                     product=self.cfg.product,
                 )
-                if actual_exit > 0:
-                    exit_price = actual_exit
+                if fill.filled_qty <= 0 or fill.fill_price_inr <= 0:
+                    raise RuntimeError(f"Exit order returned invalid fill qty={fill.filled_qty} px={fill.fill_price_inr}")
+                exit_price = fill.fill_price_inr
             except Exception as exc:
-                self._emit("ERROR", f"Market exit order error ({exc})!")
+                self._emit("ERROR", f"CRITICAL: Market exit order FAILED ({exc})! Position stays tracked -> KILL SWITCH.")
+                self.state = BotState.KILL_SWITCH
+                return
 
-        pnl = (
+        gross_pnl = (
             (exit_price - pos.entry_price) * pos.qty
             if pos.side == "LONG"
             else (pos.entry_price - exit_price) * pos.qty
         )
-        pnl = round(pnl, 2)
+        gross_pnl = round(gross_pnl, 2)
+        fees_inr = self._compute_fees_inr(pos.entry_price, exit_price, pos.qty)
+        pnl = round(gross_pnl - fees_inr, 2)
 
         self.stats.realized_pnl = round(self.stats.realized_pnl + pnl, 2)
         if pnl >= 0:
@@ -362,6 +473,7 @@ class ExecutionEngine:
             self.stats.losses += 1
             self.stats.consecutive_losses += 1
             self.stats.last_loss_time = now
+            self.stats.last_loss_side = pos.side
 
         record = {
             "entry_time": pos.entry_time.strftime("%H:%M:%S"),
@@ -372,15 +484,17 @@ class ExecutionEngine:
             "ml_prob_pct": round(pos.signal_prob * 100.0, 1),
             "entry": round(pos.entry_price, 2),
             "exit": round(exit_price, 2),
+            "gross_pnl": gross_pnl,
+            "fees_inr": fees_inr,
             "pnl": pnl,
             "reason": reason,
         }
         self.stats.trade_log.append(record)
-        self._append_journal_csv(record)
+        self._append_journal_csv(record, now)
 
         self._emit(
             "INFO",
-            f"CLOSED {pos.side} {pos.symbol} ({reason}) @ {exit_price:.2f} | Trade PnL={pnl:+.2f} | Day PnL={self.stats.realized_pnl:+.2f}",
+            f"CLOSED {pos.side} {pos.symbol} ({reason}) @ {exit_price:.2f} | Gross={gross_pnl:+.2f} Fees={fees_inr:.2f} Net={pnl:+.2f} | Day PnL={self.stats.realized_pnl:+.2f}",
         )
         self.position = None
         self.state = BotState.FLAT
