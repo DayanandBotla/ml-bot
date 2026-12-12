@@ -11,7 +11,8 @@ from bot.candle_aggregator import LiveCandleAggregator
 from bot.config import BotConfig
 from bot.execution_engine import BotState, ExecutionEngine
 from bot.features import FEATURE_COLS, build_features
-from bot.sahi_broker import PaperBrokerAdapter, from_paise, to_paise
+from bot.sahi_broker import BrokerAdapter, MarketFillResult, PaperBrokerAdapter, SahiBrokerAdapter, from_paise, to_paise
+from bot.signal_filter import compute_position_qty, evaluate_signal_filters
 from bot.train_model import create_triple_barrier_labels
 
 
@@ -190,4 +191,200 @@ def test_backtest_conservative_tiebreak_and_daily_guardrails():
     assert rep.trades[1]["breakeven_locked"] is True
     assert rep.trades[1]["pnl"] == 20.0
     assert rep.net_pnl_inr == 10.0
+
+
+def test_sahi_order_ids_partial_fill_and_qty_validation(monkeypatch):
+    cfg = BotConfig(mode="LIVE", symbol="NIFTY29DEC26C24500", qty=65, lot_size=65, freeze_quantity=130)
+    adapter = SahiBrokerAdapter(cfg)
+
+    class FakeAPI:
+        def __init__(self):
+            self.cancelled = []
+            self.calls = 0
+
+        def place_order(self, **kwargs):
+            return {"order_ids": ["ORD-901"]}
+
+        def get_order_detail(self, order_id):
+            self.calls += 1
+            if self.calls <= 10:
+                return {"order_id": order_id, "status": "OpenPartial", "filled_qty": 65, "average_price": 20050}
+            return {"order_id": order_id, "status": "Cancelled", "filled_qty": 65, "average_price": 20050}
+
+        def get_trade_list_for_order(self, order_id):
+            return {"trades": [{"qty": 65, "price": 20050}]}
+
+        def cancel_order(self, order_id):
+            self.cancelled.append(order_id)
+
+    monkeypatch.setattr("time.sleep", lambda _: None)
+    adapter.api = FakeAPI()
+    res = adapter._place_and_verify_market_sync("NFO", "NIFTY29DEC26C24500", "LONG", 130, "I")
+    assert res.order_id == "ORD-901"
+    assert res.filled_qty == 65
+    assert res.fill_price_inr == 200.50
+    assert adapter.api.cancelled == ["ORD-901"]
+
+    with pytest.raises(ValueError, match="freeze_quantity"):
+        adapter._validate_order_qty(195)
+    with pytest.raises(ValueError, match="lot_size"):
+        adapter._validate_order_qty(50)
+
+
+def test_execution_race_breakeven_failure_and_kill_switch_safety():
+    class LiveRaceBroker(BrokerAdapter):
+        is_live = True
+
+        def __init__(self):
+            self.exit_orders = 0
+            self.fail_modify = True
+            self.fail_exit = False
+            self.sl_completed_on_race = False
+
+        async def connect(self):
+            return {}
+
+        async def place_market_order(self, exchange_segment, symbol, side, qty, product):
+            res = await self.place_market_order_verified(exchange_segment, symbol, side, qty, product)
+            return res.order_id, res.fill_price_inr
+
+        async def place_market_order_verified(self, exchange_segment, symbol, side, qty, product):
+            if side == "SHORT":
+                self.exit_orders += 1
+                if self.fail_exit:
+                    raise RuntimeError("Exit rejected")
+            return MarketFillResult(order_id="MKT-1", fill_price_inr=200.0, filled_qty=qty)
+
+        async def place_sl_order(self, exchange_segment, symbol, side, qty, trigger_price_inr, product, tick_size_inr=0.05):
+            return "SL-1"
+
+        async def modify_sl_order(self, sl_order_id, new_trigger_price_inr, tick_size_inr=0.05):
+            if self.fail_modify:
+                raise RuntimeError("Rate limit")
+            return True
+
+        async def cancel_order(self, order_id):
+            if self.sl_completed_on_race:
+                raise RuntimeError("Already completed")
+            return True
+
+        async def search_instruments(self, query, segment=None, limit=25):
+            return []
+
+        async def get_order_status(self, order_id):
+            if self.sl_completed_on_race:
+                return {"order_id": order_id, "status": "COMPLETED", "filled_qty": 50, "avg_price_inr": 198.0}
+            return {"order_id": order_id, "status": "OPEN", "filled_qty": 0, "avg_price_inr": 0.0}
+
+        async def get_open_positions(self):
+            return [{"symbol": "NIFTY_TEST", "net_qty": 50}]
+
+    async def _run():
+        cfg = BotConfig(
+            mode="LIVE",
+            symbol="NIFTY_TEST",
+            qty=50,
+            min_signal_prob=0.80,
+            sl_pct=0.01,
+            target_pct=0.02,
+            breakeven_trigger_pct=0.005,
+            brokerage_per_order_inr=0.0,
+            statutory_cost_pct=0.0,
+            max_daily_loss_inr=100.0,
+            enforce_session_hours=True,
+        )
+        broker = LiveRaceBroker()
+        engine = ExecutionEngine(cfg, broker)
+        t0 = datetime(2026, 11, 2, 10, 0, 0)
+
+        assert await engine.on_signal("LONG", 0.85, t0) is True
+        # 1. Failed modify_sl_order must NOT flip breakeven_locked=True
+        await engine.on_tick(201.5, t0 + timedelta(seconds=5))
+        assert engine.position.breakeven_locked is False
+
+        # 2. If SL already filled on broker when TARGET_HIT tries to cancel SL, do NOT double-exit
+        broker.sl_completed_on_race = True
+        await engine.on_tick(204.5, t0 + timedelta(seconds=10))
+        assert broker.exit_orders == 0
+        assert engine.state == BotState.KILL_SWITCH  # -100 loss hits max_daily_loss_inr=100
+
+        # 3. reset_kill_switch -> arm must block if daily loss limit was hit
+        await engine.reset_kill_switch()
+        assert await engine.arm() == "PAUSED"
+
+        # 4. Failed market exit keeps position tracked in KILL_SWITCH (never FLAT)
+        broker2 = LiveRaceBroker()
+        broker2.fail_exit = True
+        eng2 = ExecutionEngine(cfg, broker2)
+        assert await eng2.on_signal("LONG", 0.85, t0) is True
+        await eng2.on_broker_order_update({"order_id": "SL-1", "status": "REJECTED"})
+        assert eng2.position is not None
+        assert eng2.state == BotState.KILL_SWITCH
+
+        # 5. Startup reconciliation detects untracked open broker position
+        eng3 = ExecutionEngine(cfg, LiveRaceBroker())
+        await eng3.reconcile_broker_state()
+        assert eng3.state == BotState.KILL_SWITCH
+
+    asyncio.run(_run())
+
+
+def test_vwap_zero_volume_guard_and_quiet_bar_flush():
+    df = _make_ohlcv(80)
+    df.iloc[:5, df.columns.get_loc("volume")] = 0.0
+    feat = build_features(df)
+    assert np.isfinite(feat["dist_vwap_atr"].iloc[0])
+    assert abs(feat["dist_vwap_atr"].iloc[0]) < 10.0
+
+    agg = LiveCandleAggregator(timeframe_minutes=5)
+    t0 = datetime(2026, 11, 2, 9, 15, 10)
+    assert agg.add_tick(t0, 100.0, 50.0) is None
+    assert agg.flush_if_due(datetime(2026, 11, 2, 9, 19, 59)) is None
+    flushed = agg.flush_if_due(datetime(2026, 11, 2, 9, 20, 0))
+    assert flushed is not None
+    assert len(flushed) == 1
+    assert agg.current_bar is None
+
+
+def test_signal_filters_and_dynamic_sizing():
+    cfg = BotConfig(
+        qty=65,
+        lot_size=65,
+        freeze_quantity=260,
+        sl_pct=0.005,
+        enable_volume_filter=True,
+        min_vol_zscore=-0.5,
+        enable_trend_filter=True,
+        enable_anti_fomo_filter=True,
+        enable_reentry_guard=True,
+        min_bars_after_sl=3,
+        enable_spread_filter=True,
+        max_spread_pct=0.002,
+        max_tick_staleness_sec=15.0,
+        enable_dynamic_sizing=True,
+        max_risk_per_trade_inr=500.0,
+    )
+    good = {
+        "vol_zscore_20": 0.4,
+        "ema_spread_atr": 0.25,
+        "dist_ema21_atr": 0.8,
+        "range_atr_ratio": 1.1,
+        "body_ratio": 0.45,
+    }
+    assert evaluate_signal_filters("LONG", 0.85, good, cfg, spread_pct=0.001, tick_age_sec=1.0).allowed is True
+    assert evaluate_signal_filters("LONG", 0.85, {**good, "vol_zscore_20": -0.9}, cfg).reason == "Low-volume chop"
+    assert evaluate_signal_filters("LONG", 0.85, {**good, "ema_spread_atr": -0.2}, cfg).reason == "Counter-trend LONG"
+    assert evaluate_signal_filters("LONG", 0.85, {**good, "dist_ema21_atr": 2.8}, cfg).reason == "Extended move from EMA21"
+    assert evaluate_signal_filters("LONG", 0.85, {**good, "body_ratio": 0.02}, cfg).reason == "Weak LONG candle close"
+    assert (
+        evaluate_signal_filters("LONG", 0.85, good, cfg, bars_since_last_loss=1, last_loss_side="LONG").reason
+        == "Same-direction re-entry cooldown"
+    )
+    assert evaluate_signal_filters("LONG", 0.85, good, cfg, spread_pct=0.005).reason == "Wide bid-ask spread"
+    assert evaluate_signal_filters("LONG", 0.85, good, cfg, tick_age_sec=20.0).reason == "Stale tick feed"
+
+    # At price=200, sl_pct=0.005 -> stop_dist=1.0 INR, 1 lot=65 INR risk -> 500 // 65 = 7 lots -> cap 4 lots (260 freeze)
+    assert compute_position_qty(200.0, cfg) == 260
+    # At price=1000, stop_dist=5.0 INR -> 500 // (5*65) = 1 lot = 65
+    assert compute_position_qty(1000.0, cfg) == 65
 
