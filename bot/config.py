@@ -1,0 +1,102 @@
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass, field
+from datetime import time
+from pathlib import Path
+
+try:
+    from dotenv import load_dotenv
+    load_dotenv()
+except ImportError:
+    pass
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+
+
+def _env_bool(name: str, default: bool) -> bool:
+    val = os.getenv(name)
+    if val is None:
+        return default
+    return val.strip().lower() in ("1", "true", "yes", "on")
+
+
+@dataclass
+class BotConfig:
+    # Execution Mode: "SIMULATOR", "PAPER", or "LIVE"
+    mode: str = field(default_factory=lambda: os.getenv("BOT_MODE", "SIMULATOR").upper())
+
+    # Sahi Credentials
+    sahi_key_id: str = field(default_factory=lambda: os.getenv("SAHI_KEY_ID", ""))
+    sahi_secret: str = field(default_factory=lambda: os.getenv("SAHI_SECRET", ""))
+    sahi_totp_secret: str = field(default_factory=lambda: os.getenv("SAHI_TOTP_SECRET", ""))
+
+    # Active Instrument (Order API uses exchange_segment + symbol; Market Data uses instrument_id)
+    exchange_segment: str = field(default_factory=lambda: os.getenv("SAHI_EXCHANGE_SEGMENT", "NFO").upper())
+    symbol: str = field(default_factory=lambda: os.getenv("SAHI_SYMBOL", "NIFTY_DEMO_CE").upper())
+    qty: int = field(default_factory=lambda: int(os.getenv("SAHI_QTY", "65")))
+    product: str = field(default_factory=lambda: os.getenv("SAHI_PRODUCT", "I").upper())  # I = Intraday, M = Margin, C = CNC
+    tick_size_inr: float = field(default_factory=lambda: float(os.getenv("SAHI_TICK_SIZE_INR", "0.05")))
+    instrument_id: int = 0  # Resolved from Sahi Scrip Master on startup
+
+    # Candle & Model Parameters
+    timeframe_minutes: int = field(default_factory=lambda: int(os.getenv("TIMEFRAME_MINUTES", "5")))
+    min_history_bars: int = 60
+    min_signal_prob: float = field(default_factory=lambda: float(os.getenv("MIN_SIGNAL_PROB", "0.80")))
+    allow_short: bool = field(default_factory=lambda: _env_bool("ALLOW_SHORT", False))
+
+    # Strict Risk & Trade Geometry (fractional decimals: 0.0040 == 0.40%)
+    sl_pct: float = field(default_factory=lambda: float(os.getenv("SL_PCT", "0.0040")))
+    target_pct: float = field(default_factory=lambda: float(os.getenv("TARGET_PCT", "0.0050")))
+    breakeven_trigger_pct: float = field(default_factory=lambda: float(os.getenv("BREAKEVEN_TRIGGER_PCT", "0.0025")))
+    trail_step_pct: float = field(default_factory=lambda: float(os.getenv("TRAIL_STEP_PCT", "0.0015")))
+    slippage_and_cost_pct: float = field(default_factory=lambda: float(os.getenv("SLIPPAGE_AND_COST_PCT", "0.0005")))
+    sl_modify_min_interval_sec: float = 2.0  # Rate-limit protection on Sahi modify_order
+
+    # Daily Discipline Guardrails
+    max_trades_per_day: int = field(default_factory=lambda: int(os.getenv("MAX_TRADES_PER_DAY", "4")))
+    max_daily_loss_inr: float = field(default_factory=lambda: float(os.getenv("MAX_DAILY_LOSS_INR", "3000.0")))
+    max_consecutive_losses: int = field(default_factory=lambda: int(os.getenv("MAX_CONSECUTIVE_LOSSES", "2")))
+    cooldown_seconds_after_loss: int = field(default_factory=lambda: int(os.getenv("COOLDOWN_SECONDS_AFTER_LOSS", "600")))
+
+    # Session Window (IST)
+    trade_start: time = time(9, 25)
+    no_new_entry_after: time = time(14, 45)
+    force_square_off: time = time(15, 15)
+    enforce_session_hours: bool = True
+
+    # Paths
+    long_model_path: str = str(PROJECT_ROOT / "artifacts" / "lgbm_long.joblib")
+    short_model_path: str = str(PROJECT_ROOT / "artifacts" / "lgbm_short.joblib")
+    validation_report_path: str = str(PROJECT_ROOT / "artifacts" / "validation_report.json")
+    logs_dir: str = str(PROJECT_ROOT / "logs")
+
+    # Server
+    ui_host: str = field(default_factory=lambda: os.getenv("UI_HOST", "127.0.0.1"))
+    ui_port: int = field(default_factory=lambda: int(os.getenv("UI_PORT", "8000")))
+
+    def to_public_dict(self) -> dict:
+        return {
+            "mode": self.mode,
+            "exchange_segment": self.exchange_segment,
+            "symbol": self.symbol,
+            "instrument_id": self.instrument_id,
+            "qty": self.qty,
+            "product": self.product,
+            "tick_size_inr": self.tick_size_inr,
+            "timeframe_minutes": self.timeframe_minutes,
+            "min_signal_prob": round(self.min_signal_prob, 4),
+            "allow_short": self.allow_short,
+            "sl_pct": round(self.sl_pct, 5),
+            "target_pct": round(self.target_pct, 5),
+            "breakeven_trigger_pct": round(self.breakeven_trigger_pct, 5),
+            "trail_step_pct": round(self.trail_step_pct, 5),
+            "max_trades_per_day": self.max_trades_per_day,
+            "max_daily_loss_inr": round(self.max_daily_loss_inr, 2),
+            "max_consecutive_losses": self.max_consecutive_losses,
+            "cooldown_seconds_after_loss": self.cooldown_seconds_after_loss,
+            "trade_start": self.trade_start.strftime("%H:%M"),
+            "no_new_entry_after": self.no_new_entry_after.strftime("%H:%M"),
+            "force_square_off": self.force_square_off.strftime("%H:%M"),
+            "enforce_session_hours": self.enforce_session_hours,
+        }

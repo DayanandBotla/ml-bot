@@ -1,0 +1,20 @@
+# Core ML & Data
+numpy>=1.26.0
+pandas>=2.2.0
+lightgbm>=4.3.0
+scikit-learn>=1.4.0
+joblib>=1.4.0
+
+# Sahi Broker SDK & TOTP Auth
+sahiapi>=0.5.0
+pyotp>=2.9.0
+
+# Web Server, WebSockets & Config
+fastapi>=0.111.0
+uvicorn[standard]>=0.30.0
+pydantic>=2.7.0
+python-dotenv>=1.0.1
+
+# Testing
+pytest>=8.2.0
+pytest-asyncio>=0.23.0

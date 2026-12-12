@@ -1,0 +1,603 @@
+from __future__ import annotations
+
+import argparse
+import json
+import math
+from dataclasses import asdict, dataclass, field
+from datetime import date, datetime
+from pathlib import Path
+from typing import Optional
+
+import joblib
+import numpy as np
+import pandas as pd
+from sklearn.model_selection import TimeSeriesSplit
+
+from bot.config import BotConfig
+from bot.features import FEATURE_COLS, build_features
+from bot.sahi_broker import from_paise, to_paise
+from bot.train_model import create_triple_barrier_labels, fit_calibrated_lgbm
+
+
+@dataclass
+class BacktestPosition:
+    side: str
+    qty: int
+    entry_price: float
+    sl_price: float
+    target_price: float
+    entry_time: datetime
+    entry_date: date
+    signal_prob: float
+    highest_seen: float
+    lowest_seen: float
+    breakeven_locked: bool = False
+
+
+@dataclass
+class DailyGuardState:
+    day: date
+    realized_pnl: float = 0.0
+    trades_taken: int = 0
+    consecutive_losses: int = 0
+    last_loss_time: Optional[datetime] = None
+    halted: bool = False
+
+
+@dataclass
+class BacktestReport:
+    mode: str
+    source_csv: str
+    start_time: str
+    end_time: str
+    total_bars: int
+    evaluated_bars: int
+    trading_days: int
+    threshold_pct: float
+    allow_short: bool
+    qty: int
+    sl_pct: float
+    target_pct: float
+    slippage_and_cost_pct: float
+    max_long_prob_pct: float
+    max_short_prob_pct: float
+    total_trades: int
+    wins: int
+    losses: int
+    win_rate_pct: float
+    net_pnl_inr: float
+    avg_pnl_inr: float
+    profit_factor: Optional[float]
+    max_drawdown_inr: float
+    daily_sharpe: Optional[float]
+    exit_reasons: dict[str, int] = field(default_factory=dict)
+    skipped_signals: dict[str, int] = field(default_factory=dict)
+    trades: list[dict] = field(default_factory=list)
+    daily_summary: list[dict] = field(default_factory=list)
+
+
+def _snap(price_inr: float, tick_size_inr: float) -> float:
+    return from_paise(to_paise(price_inr, tick_size_inr))
+
+
+def _apply_slippage(price: float, txn_side: str, slippage_pct: float) -> float:
+    """Apply market-order slippage: BUY pays higher, SELL receives lower."""
+    if txn_side == "LONG":
+        return price * (1.0 + slippage_pct)
+    return max(0.05, price * (1.0 - slippage_pct))
+
+
+def _can_open_trade(
+    guard: DailyGuardState,
+    cfg: BotConfig,
+    entry_ts: datetime,
+    side: str,
+    prob: float,
+) -> tuple[bool, str]:
+    if guard.halted:
+        return False, "Daily kill switch active"
+    if side == "SHORT" and not cfg.allow_short:
+        return False, "SHORT disabled"
+    if prob < cfg.min_signal_prob:
+        return False, "Below probability threshold"
+    if cfg.enforce_session_hours:
+        t = entry_ts.time()
+        if t < cfg.trade_start or t > cfg.no_new_entry_after:
+            return False, "Outside session window"
+    if guard.trades_taken >= cfg.max_trades_per_day:
+        return False, "Max daily trades reached"
+    if guard.realized_pnl <= -cfg.max_daily_loss_inr:
+        guard.halted = True
+        return False, "Max daily loss reached"
+    if guard.consecutive_losses >= cfg.max_consecutive_losses:
+        guard.halted = True
+        return False, "Max consecutive losses reached"
+    if guard.last_loss_time is not None:
+        elapsed = (entry_ts - guard.last_loss_time).total_seconds()
+        if 0 <= elapsed < cfg.cooldown_seconds_after_loss:
+            return False, "Post-loss cooldown active"
+    return True, "OK"
+
+
+def _compute_metrics(
+    *,
+    mode: str,
+    source_csv: str,
+    df: pd.DataFrame,
+    evaluated_bars: int,
+    cfg: BotConfig,
+    max_long_prob: float,
+    max_short_prob: float,
+    trades: list[dict],
+    skipped: dict[str, int],
+) -> BacktestReport:
+    total_trades = len(trades)
+    wins = sum(1 for t in trades if t["pnl"] >= 0)
+    losses = total_trades - wins
+    win_rate_pct = round((wins / total_trades) * 100.0, 2) if total_trades > 0 else 0.0
+    net_pnl = round(sum(t["pnl"] for t in trades), 2)
+    avg_pnl = round(net_pnl / total_trades, 2) if total_trades > 0 else 0.0
+
+    gross_win = sum(t["pnl"] for t in trades if t["pnl"] > 0)
+    gross_loss = abs(sum(t["pnl"] for t in trades if t["pnl"] < 0))
+    profit_factor = round(gross_win / gross_loss, 3) if gross_loss > 0 else (None if gross_win == 0 else 999.0)
+
+    equity = 0.0
+    peak = 0.0
+    max_dd = 0.0
+    exit_reasons: dict[str, int] = {}
+    daily_map: dict[str, dict] = {}
+
+    for t in trades:
+        equity += t["pnl"]
+        peak = max(peak, equity)
+        max_dd = max(max_dd, peak - equity)
+        r = t["reason"]
+        exit_reasons[r] = exit_reasons.get(r, 0) + 1
+
+        d_key = t["entry_time"][:10]
+        if d_key not in daily_map:
+            daily_map[d_key] = {"date": d_key, "trades": 0, "wins": 0, "losses": 0, "pnl": 0.0}
+        daily_map[d_key]["trades"] += 1
+        if t["pnl"] >= 0:
+            daily_map[d_key]["wins"] += 1
+        else:
+            daily_map[d_key]["losses"] += 1
+        daily_map[d_key]["pnl"] = round(daily_map[d_key]["pnl"] + t["pnl"], 2)
+
+    all_days = sorted({ts.date() for ts in df.index})
+    daily_pnls = [daily_map.get(d.isoformat(), {"pnl": 0.0})["pnl"] for d in all_days]
+    daily_sharpe: Optional[float] = None
+    if len(daily_pnls) > 1:
+        std = float(np.std(daily_pnls, ddof=1))
+        if std > 1e-9:
+            daily_sharpe = round((float(np.mean(daily_pnls)) / std) * math.sqrt(252.0), 3)
+
+    return BacktestReport(
+        mode=mode,
+        source_csv=source_csv,
+        start_time=df.index[0].strftime("%Y-%m-%d %H:%M:%S"),
+        end_time=df.index[-1].strftime("%Y-%m-%d %H:%M:%S"),
+        total_bars=int(len(df)),
+        evaluated_bars=int(evaluated_bars),
+        trading_days=len(all_days),
+        threshold_pct=round(cfg.min_signal_prob * 100.0, 2),
+        allow_short=cfg.allow_short,
+        qty=cfg.qty,
+        sl_pct=round(cfg.sl_pct * 100.0, 3),
+        target_pct=round(cfg.target_pct * 100.0, 3),
+        slippage_and_cost_pct=round(cfg.slippage_and_cost_pct * 100.0, 4),
+        max_long_prob_pct=round(max_long_prob * 100.0, 2),
+        max_short_prob_pct=round(max_short_prob * 100.0, 2),
+        total_trades=total_trades,
+        wins=wins,
+        losses=losses,
+        win_rate_pct=win_rate_pct,
+        net_pnl_inr=net_pnl,
+        avg_pnl_inr=avg_pnl,
+        profit_factor=profit_factor,
+        max_drawdown_inr=round(max_dd, 2),
+        daily_sharpe=daily_sharpe,
+        exit_reasons=exit_reasons,
+        skipped_signals=skipped,
+        trades=trades,
+        daily_summary=list(daily_map.values()),
+    )
+
+
+def simulate_on_scored_bars(
+    df: pd.DataFrame,
+    long_probs: pd.Series,
+    short_probs: pd.Series,
+    cfg: BotConfig,
+    *,
+    eval_mask: Optional[pd.Series] = None,
+    mode: str = "model",
+    source_csv: str = "",
+) -> BacktestReport:
+    """
+    Bar-by-bar zero-lookahead historical backtest using exact ExecutionEngine discipline:
+      - Signal at bar `i` close -> market entry at bar `i+1` open (+ slippage).
+      - Conservative intra-bar tie-breaking: SL checked before Target.
+      - Breakeven profit lock & trailing SL updated at end of bar using bar high/low.
+      - Daily limits reset at each calendar day boundary.
+    """
+    if df.empty:
+        raise ValueError("Cannot backtest on an empty DataFrame.")
+
+    opens = df["open"].to_numpy(dtype=float)
+    highs = df["high"].to_numpy(dtype=float)
+    lows = df["low"].to_numpy(dtype=float)
+    closes = df["close"].to_numpy(dtype=float)
+    timestamps = list(df.index.to_pydatetime())
+    dates = [ts.date() for ts in timestamps]
+
+    p_long = long_probs.reindex(df.index).to_numpy(dtype=float)
+    p_short = short_probs.reindex(df.index).to_numpy(dtype=float)
+
+    if eval_mask is None:
+        eval_arr = np.ones(len(df), dtype=bool)
+    else:
+        eval_arr = eval_mask.reindex(df.index, fill_value=False).to_numpy(dtype=bool)
+
+    pos: Optional[BacktestPosition] = None
+    guard = DailyGuardState(day=dates[0])
+    trades: list[dict] = []
+    skipped: dict[str, int] = {}
+
+    def _close_pos(exit_price: float, exit_ts: datetime, reason: str, apply_exit_slip: bool) -> None:
+        nonlocal pos, guard
+        assert pos is not None
+        exit_side = "SHORT" if pos.side == "LONG" else "LONG"
+        fill_exit = _apply_slippage(exit_price, exit_side, cfg.slippage_and_cost_pct) if apply_exit_slip else exit_price
+        fill_exit = round(fill_exit, 2)
+
+        pnl = (
+            (fill_exit - pos.entry_price) * pos.qty
+            if pos.side == "LONG"
+            else (pos.entry_price - fill_exit) * pos.qty
+        )
+        pnl = round(pnl, 2)
+
+        if pos.entry_date == guard.day:
+            guard.realized_pnl = round(guard.realized_pnl + pnl, 2)
+            if pnl >= 0:
+                guard.consecutive_losses = 0
+            else:
+                guard.consecutive_losses += 1
+                guard.last_loss_time = exit_ts
+            if guard.realized_pnl <= -cfg.max_daily_loss_inr or guard.consecutive_losses >= cfg.max_consecutive_losses:
+                guard.halted = True
+
+        trades.append(
+            {
+                "entry_time": pos.entry_time.strftime("%Y-%m-%d %H:%M:%S"),
+                "exit_time": exit_ts.strftime("%Y-%m-%d %H:%M:%S"),
+                "side": pos.side,
+                "qty": pos.qty,
+                "ml_prob_pct": round(pos.signal_prob * 100.0, 2),
+                "entry": round(pos.entry_price, 2),
+                "exit": fill_exit,
+                "final_sl": round(pos.sl_price, 2),
+                "target": round(pos.target_price, 2),
+                "breakeven_locked": pos.breakeven_locked,
+                "pnl": pnl,
+                "reason": reason,
+            }
+        )
+        pos = None
+
+    n = len(df)
+    for j in range(n):
+        cur_day = dates[j]
+        cur_ts = timestamps[j]
+
+        # Force close overnight carryover on previous bar close before resetting daily state
+        if pos is not None and cur_day != pos.entry_date:
+            _close_pos(closes[j - 1], timestamps[j - 1], "EOD_SQUARE_OFF", apply_exit_slip=True)
+
+        if cur_day != guard.day:
+            guard = DailyGuardState(day=cur_day)
+
+        # Manage open position during bar `j`
+        if pos is not None:
+            # If this bar falls outside evaluated fold (walk-forward gap), exit cleanly at open
+            if not eval_arr[j]:
+                _close_pos(opens[j], cur_ts, "FOLD_BOUNDARY_EXIT", apply_exit_slip=True)
+            elif cfg.enforce_session_hours and cur_ts.time() >= cfg.force_square_off:
+                _close_pos(opens[j], cur_ts, "EOD_SQUARE_OFF", apply_exit_slip=True)
+            else:
+                if pos.side == "LONG":
+                    if lows[j] <= pos.sl_price:
+                        sl_fill = min(pos.sl_price, opens[j])
+                        _close_pos(sl_fill, cur_ts, "SL_HIT", apply_exit_slip=False)
+                    elif highs[j] >= pos.target_price:
+                        tp_fill = max(pos.target_price, opens[j])
+                        _close_pos(tp_fill, cur_ts, "TARGET_HIT", apply_exit_slip=True)
+                    else:
+                        pos.highest_seen = max(pos.highest_seen, highs[j])
+                        pos.lowest_seen = min(pos.lowest_seen, lows[j])
+                        gain_pct = (pos.highest_seen - pos.entry_price) / pos.entry_price
+                        if not pos.breakeven_locked and gain_pct >= cfg.breakeven_trigger_pct:
+                            new_sl = _snap(pos.entry_price * (1.0 + cfg.slippage_and_cost_pct), cfg.tick_size_inr)
+                            if new_sl > pos.sl_price:
+                                pos.sl_price = new_sl
+                                pos.breakeven_locked = True
+                        elif pos.breakeven_locked:
+                            trail_sl = _snap(pos.highest_seen * (1.0 - cfg.trail_step_pct), cfg.tick_size_inr)
+                            if trail_sl > pos.sl_price:
+                                pos.sl_price = trail_sl
+                else:
+                    if highs[j] >= pos.sl_price:
+                        sl_fill = max(pos.sl_price, opens[j])
+                        _close_pos(sl_fill, cur_ts, "SL_HIT", apply_exit_slip=False)
+                    elif lows[j] <= pos.target_price:
+                        tp_fill = min(pos.target_price, opens[j])
+                        _close_pos(tp_fill, cur_ts, "TARGET_HIT", apply_exit_slip=True)
+                    else:
+                        pos.highest_seen = max(pos.highest_seen, highs[j])
+                        pos.lowest_seen = min(pos.lowest_seen, lows[j])
+                        gain_pct = (pos.entry_price - pos.lowest_seen) / pos.entry_price
+                        if not pos.breakeven_locked and gain_pct >= cfg.breakeven_trigger_pct:
+                            new_sl = _snap(pos.entry_price * (1.0 - cfg.slippage_and_cost_pct), cfg.tick_size_inr)
+                            if new_sl < pos.sl_price:
+                                pos.sl_price = new_sl
+                                pos.breakeven_locked = True
+                        elif pos.breakeven_locked:
+                            trail_sl = _snap(pos.lowest_seen * (1.0 + cfg.trail_step_pct), cfg.tick_size_inr)
+                            if trail_sl < pos.sl_price:
+                                pos.sl_price = trail_sl
+
+        # Evaluate signal at bar `j` close -> enters at bar `j+1` open
+        if pos is not None or j + 1 >= n:
+            continue
+        if not (eval_arr[j] and eval_arr[j + 1]):
+            continue
+        if j + 1 < cfg.min_history_bars:
+            continue
+        if dates[j + 1] != cur_day:
+            continue
+
+        lp = p_long[j]
+        sp = p_short[j]
+        sig_side: Optional[str] = None
+        sig_prob = 0.0
+
+        if not np.isnan(lp) and lp >= cfg.min_signal_prob:
+            sig_side = "LONG"
+            sig_prob = float(lp)
+        elif cfg.allow_short and not np.isnan(sp) and sp >= cfg.min_signal_prob:
+            sig_side = "SHORT"
+            sig_prob = float(sp)
+
+        if sig_side is None:
+            continue
+
+        entry_ts = timestamps[j + 1]
+        allowed, reason = _can_open_trade(guard, cfg, entry_ts, sig_side, sig_prob)
+        if not allowed:
+            skipped[reason] = skipped.get(reason, 0) + 1
+            continue
+
+        entry_fill = round(_apply_slippage(opens[j + 1], sig_side, cfg.slippage_and_cost_pct), 2)
+        if sig_side == "LONG":
+            sl_px = _snap(entry_fill * (1.0 - cfg.sl_pct), cfg.tick_size_inr)
+            tgt_px = _snap(entry_fill * (1.0 + cfg.target_pct), cfg.tick_size_inr)
+        else:
+            sl_px = _snap(entry_fill * (1.0 + cfg.sl_pct), cfg.tick_size_inr)
+            tgt_px = _snap(entry_fill * (1.0 - cfg.target_pct), cfg.tick_size_inr)
+
+        guard.trades_taken += 1
+        pos = BacktestPosition(
+            side=sig_side,
+            qty=cfg.qty,
+            entry_price=entry_fill,
+            sl_price=sl_px,
+            target_price=tgt_px,
+            entry_time=entry_ts,
+            entry_date=dates[j + 1],
+            signal_prob=sig_prob,
+            highest_seen=entry_fill,
+            lowest_seen=entry_fill,
+        )
+
+    if pos is not None:
+        _close_pos(closes[-1], timestamps[-1], "END_OF_DATA", apply_exit_slip=True)
+
+    valid_long = p_long[eval_arr & ~np.isnan(p_long)]
+    valid_short = p_short[eval_arr & ~np.isnan(p_short)]
+    max_long = float(valid_long.max()) if len(valid_long) > 0 else 0.0
+    max_short = float(valid_short.max()) if len(valid_short) > 0 else 0.0
+
+    return _compute_metrics(
+        mode=mode,
+        source_csv=source_csv,
+        df=df,
+        evaluated_bars=int(eval_arr.sum()),
+        cfg=cfg,
+        max_long_prob=max_long,
+        max_short_prob=max_short,
+        trades=trades,
+        skipped=skipped,
+    )
+
+
+def run_saved_model_backtest(
+    df: pd.DataFrame,
+    cfg: BotConfig,
+    *,
+    oos_tail: Optional[float] = None,
+    source_csv: str = "",
+) -> BacktestReport:
+    """Score historical OHLCV with saved artifacts (`lgbm_long.joblib` / `lgbm_short.joblib`)."""
+    feat_df = build_features(df)
+    valid_mask = ~feat_df[FEATURE_COLS].isna().any(axis=1)
+    valid_X = feat_df.loc[valid_mask, FEATURE_COLS]
+
+    long_probs = pd.Series(np.nan, index=df.index, dtype=float)
+    short_probs = pd.Series(np.nan, index=df.index, dtype=float)
+
+    if Path(cfg.long_model_path).exists() and not valid_X.empty:
+        long_model = joblib.load(cfg.long_model_path)["model"]
+        long_probs.loc[valid_X.index] = long_model.predict_proba(valid_X)[:, 1]
+
+    if cfg.allow_short and Path(cfg.short_model_path).exists() and not valid_X.empty:
+        short_model = joblib.load(cfg.short_model_path)["model"]
+        short_probs.loc[valid_X.index] = short_model.predict_proba(valid_X)[:, 1]
+
+    eval_mask = valid_mask.copy()
+    if oos_tail is not None and 0.0 < oos_tail < 1.0:
+        cutoff = int(len(df) * (1.0 - oos_tail))
+        tail_mask = pd.Series(False, index=df.index)
+        tail_mask.iloc[cutoff:] = True
+        eval_mask = eval_mask & tail_mask
+
+    return simulate_on_scored_bars(
+        df,
+        long_probs,
+        short_probs,
+        cfg,
+        eval_mask=eval_mask,
+        mode=f"saved_model_oos_{int(oos_tail * 100)}pct" if oos_tail else "saved_model",
+        source_csv=source_csv,
+    )
+
+
+def run_walk_forward_backtest(
+    df: pd.DataFrame,
+    cfg: BotConfig,
+    *,
+    horizon_bars: int = 12,
+    n_splits: int = 5,
+    gap: int = 25,
+    source_csv: str = "",
+) -> BacktestReport:
+    """
+    Purged walk-forward out-of-sample backtest:
+    Trains fresh calibrated LightGBM models per expanding fold and evaluates
+    trades strictly on the out-of-sample validation bars.
+    """
+    feat_df = build_features(df)
+    long_target = create_triple_barrier_labels(
+        feat_df, cfg.sl_pct, cfg.target_pct, cfg.slippage_and_cost_pct, horizon_bars=horizon_bars, side="LONG"
+    )
+    short_target = (
+        create_triple_barrier_labels(
+            feat_df, cfg.sl_pct, cfg.target_pct, cfg.slippage_and_cost_pct, horizon_bars=horizon_bars, side="SHORT"
+        )
+        if cfg.allow_short
+        else pd.Series(0.0, index=df.index)
+    )
+
+    valid_idx = feat_df.dropna(subset=FEATURE_COLS).index.intersection(long_target.dropna().index)
+    if cfg.allow_short:
+        valid_idx = valid_idx.intersection(short_target.dropna().index)
+
+    if len(valid_idx) < 400:
+        raise ValueError(f"Not enough valid bars ({len(valid_idx)}) for walk-forward backtest (need 400+).")
+
+    X = feat_df.loc[valid_idx, FEATURE_COLS]
+    y_long = long_target.loc[valid_idx].astype(int)
+    y_short = short_target.loc[valid_idx].astype(int)
+
+    tscv = TimeSeriesSplit(n_splits=n_splits, gap=gap)
+    oos_long = pd.Series(np.nan, index=df.index, dtype=float)
+    oos_short = pd.Series(np.nan, index=df.index, dtype=float)
+    eval_mask = pd.Series(False, index=df.index)
+
+    for train_i, val_i in tscv.split(X):
+        cal_split = int(len(train_i) * 0.8)
+        tr_i, cal_i = train_i[:cal_split], train_i[cal_split:]
+
+        m_long = fit_calibrated_lgbm(X.iloc[tr_i], y_long.iloc[tr_i], X.iloc[cal_i], y_long.iloc[cal_i])
+        val_dates = X.index[val_i]
+        oos_long.loc[val_dates] = m_long.predict_proba(X.iloc[val_i])[:, 1]
+
+        if cfg.allow_short:
+            m_short = fit_calibrated_lgbm(X.iloc[tr_i], y_short.iloc[tr_i], X.iloc[cal_i], y_short.iloc[cal_i])
+            oos_short.loc[val_dates] = m_short.predict_proba(X.iloc[val_i])[:, 1]
+
+        eval_mask.loc[val_dates] = True
+
+    return simulate_on_scored_bars(
+        df,
+        oos_long,
+        oos_short,
+        cfg,
+        eval_mask=eval_mask,
+        mode="walk_forward_oos",
+        source_csv=source_csv,
+    )
+
+
+def print_backtest_report(rep: BacktestReport) -> None:
+    print(f"\n=== Historical Backtest Report [{rep.mode}] ===")
+    print(f"Source CSV     : {rep.source_csv}")
+    print(f"Period         : {rep.start_time} -> {rep.end_time} ({rep.trading_days} days)")
+    print(f"Bars           : {rep.evaluated_bars} evaluated / {rep.total_bars} total")
+    print(
+        f"Config         : Threshold={rep.threshold_pct:.1f}% | Qty={rep.qty} | "
+        f"SL={rep.sl_pct:.2f}% | TGT={rep.target_pct:.2f}% | Slip={rep.slippage_and_cost_pct:.3f}% | AllowShort={rep.allow_short}"
+    )
+    print(f"Max ML Probs   : LONG={rep.max_long_prob_pct:.2f}% | SHORT={rep.max_short_prob_pct:.2f}%")
+    print(f"Trades         : {rep.total_trades} (Wins={rep.wins}, Losses={rep.losses}, WinRate={rep.win_rate_pct:.2f}%)")
+    print(f"Net PnL        : {rep.net_pnl_inr:+.2f} INR | Avg/Trade={rep.avg_pnl_inr:+.2f} INR")
+    print(f"Profit Factor  : {rep.profit_factor if rep.profit_factor is not None else 'N/A'} | Max Drawdown={rep.max_drawdown_inr:.2f} INR | Daily Sharpe={rep.daily_sharpe if rep.daily_sharpe is not None else 'N/A'}")
+    if rep.exit_reasons:
+        print(f"Exit Reasons   : {rep.exit_reasons}")
+    if rep.skipped_signals:
+        print(f"Skipped Signals: {rep.skipped_signals}")
+    if rep.total_trades == 0:
+        print(
+            "Note: 0 trades triggered. Calibrated probabilities stayed below "
+            f"{rep.threshold_pct:.1f}% (max LONG={rep.max_long_prob_pct:.2f}%, SHORT={rep.max_short_prob_pct:.2f}%)."
+        )
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Run historical backtest using exact BotConfig & ExecutionEngine discipline.")
+    parser.add_argument("--csv", required=True, help="Historical OHLCV CSV (datetime,open,high,low,close,volume)")
+    parser.add_argument("--mode", choices=["model", "walk-forward"], default="model", help="Evaluation mode")
+    parser.add_argument("--oos-tail", type=float, default=None, help="Evaluate only the final fraction of bars (e.g. 0.15)")
+    parser.add_argument("--threshold", type=float, default=None, help="Override MIN_SIGNAL_PROB (e.g. 0.70)")
+    parser.add_argument("--allow-short", action="store_true", help="Enable SHORT signals during backtest")
+    parser.add_argument("--qty", type=int, default=None, help="Override trade quantity")
+    parser.add_argument("--sl-pct", type=float, default=None, help="Override SL_PCT (decimal, e.g. 0.004)")
+    parser.add_argument("--target-pct", type=float, default=None, help="Override TARGET_PCT (decimal, e.g. 0.005)")
+    parser.add_argument("--horizon", type=int, default=12, help="Triple-barrier horizon for walk-forward mode")
+    parser.add_argument("--out-json", default="artifacts/backtest_report.json", help="Path to write JSON report")
+    args = parser.parse_args()
+
+    cfg = BotConfig()
+    if args.threshold is not None:
+        cfg.min_signal_prob = args.threshold
+    if args.allow_short:
+        cfg.allow_short = True
+    if args.qty is not None:
+        cfg.qty = args.qty
+    if args.sl_pct is not None:
+        cfg.sl_pct = args.sl_pct
+    if args.target_pct is not None:
+        cfg.target_pct = args.target_pct
+
+    df = pd.read_csv(args.csv, parse_dates=["datetime"]).set_index("datetime").sort_index()
+    required = {"open", "high", "low", "close", "volume"}
+    missing = required - set(df.columns)
+    if missing:
+        raise ValueError(f"CSV missing required columns: {sorted(missing)}")
+
+    if args.mode == "walk-forward":
+        report = run_walk_forward_backtest(df, cfg, horizon_bars=args.horizon, source_csv=str(args.csv))
+    else:
+        report = run_saved_model_backtest(df, cfg, oos_tail=args.oos_tail, source_csv=str(args.csv))
+
+    print_backtest_report(report)
+
+    out_path = Path(args.out_json)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(asdict(report), indent=2), encoding="utf-8")
+    print(f"Saved backtest report -> {out_path}")
+
+
+if __name__ == "__main__":
+    main()

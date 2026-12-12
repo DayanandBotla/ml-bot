@@ -1,0 +1,364 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+from collections import deque
+from contextlib import asynccontextmanager
+from datetime import datetime
+from pathlib import Path
+from typing import Optional
+
+import joblib
+import pandas as pd
+from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi.responses import HTMLResponse
+from pydantic import BaseModel, Field
+
+from bot.candle_aggregator import LiveCandleAggregator
+from bot.config import PROJECT_ROOT, BotConfig
+from bot.execution_engine import BotState, ExecutionEngine
+from bot.features import FEATURE_COLS, build_features
+from bot.sahi_broker import (
+    PaperBrokerAdapter,
+    SahiBrokerAdapter,
+    SahiFeedRunner,
+    SimulatorFeedRunner,
+)
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)s | %(name)s | %(message)s")
+log = logging.getLogger("main")
+
+
+class UpdateConfigRequest(BaseModel):
+    min_signal_prob: Optional[float] = Field(None, ge=0.50, le=0.98)
+    sl_pct: Optional[float] = Field(None, ge=0.001, le=0.10)
+    target_pct: Optional[float] = Field(None, ge=0.001, le=0.20)
+    breakeven_trigger_pct: Optional[float] = Field(None, ge=0.0005, le=0.10)
+    trail_step_pct: Optional[float] = Field(None, ge=0.0005, le=0.10)
+    max_trades_per_day: Optional[int] = Field(None, ge=1, le=20)
+    max_daily_loss_inr: Optional[float] = Field(None, ge=100.0, le=500000.0)
+    max_consecutive_losses: Optional[int] = Field(None, ge=1, le=10)
+    allow_short: Optional[bool] = None
+    enforce_session_hours: Optional[bool] = None
+
+
+class SelectInstrumentRequest(BaseModel):
+    exchange_segment: str
+    symbol: str
+    qty: int = Field(ge=1)
+    instrument_id: Optional[int] = None
+    tick_size_inr: Optional[float] = None
+
+
+class BotRuntime:
+    def __init__(self):
+        self.cfg = BotConfig()
+        self.events: deque[dict] = deque(maxlen=120)
+        self.feed_status: str = "INIT"
+        self.broker_info: dict = {}
+        self.long_model = None
+        self.short_model = None
+        self.last_long_prob: float = 0.0
+        self.last_short_prob: float = 0.0
+        self.last_bar_time: str = "-"
+        self.score_history: deque[dict] = deque(maxlen=60)
+        self.validation_report: dict = {}
+        self.ws_clients: set[WebSocket] = set()
+
+        self.aggregator = LiveCandleAggregator(timeframe_minutes=self.cfg.timeframe_minutes)
+        self.sahi_adapter: Optional[SahiBrokerAdapter] = None
+        self.feed_runner = None
+        self.engine: Optional[ExecutionEngine] = None
+
+    def push_event(self, level: str, message: str) -> None:
+        self.events.appendleft(
+            {"time": datetime.now().strftime("%H:%M:%S"), "level": level, "msg": message}
+        )
+
+    def load_models(self) -> None:
+        if Path(self.cfg.long_model_path).exists():
+            bundle = joblib.load(self.cfg.long_model_path)
+            self.long_model = bundle["model"]
+            self.push_event("INFO", f"Loaded calibrated LONG model ({Path(self.cfg.long_model_path).name}).")
+        else:
+            self.push_event("WARN", "LONG model missing. Run `python -m bot.train_model --csv data/sample_5m.csv`.")
+
+        if Path(self.cfg.short_model_path).exists():
+            bundle = joblib.load(self.cfg.short_model_path)
+            self.short_model = bundle["model"]
+            self.push_event("INFO", f"Loaded calibrated SHORT model ({Path(self.cfg.short_model_path).name}).")
+
+        if Path(self.cfg.validation_report_path).exists():
+            self.validation_report = json.loads(Path(self.cfg.validation_report_path).read_text(encoding="utf-8"))
+
+    def preload_warmup_from_csv_if_available(self) -> None:
+        sample_csv = PROJECT_ROOT / "data" / "sample_5m.csv"
+        if self.cfg.mode == "SIMULATOR" and sample_csv.exists():
+            df = pd.read_csv(sample_csv, parse_dates=["datetime"]).set_index("datetime").sort_index()
+            loaded = self.aggregator.preload_history(df.tail(80))
+            self.push_event("INFO", f"Preloaded {loaded} warm-up bars for instant simulator ML scoring.")
+
+    async def startup(self) -> None:
+        self.load_models()
+
+        if self.cfg.mode == "LIVE":
+            self.sahi_adapter = SahiBrokerAdapter(self.cfg)
+            broker = self.sahi_adapter
+        elif self.cfg.mode == "PAPER":
+            self.sahi_adapter = SahiBrokerAdapter(self.cfg)
+            broker = PaperBrokerAdapter(self.cfg, sahi_reader=self.sahi_adapter)
+        else:
+            self.cfg.mode = "SIMULATOR"
+            broker = PaperBrokerAdapter(self.cfg, sahi_reader=None)
+
+        self.engine = ExecutionEngine(self.cfg, broker, event_sink=self.push_event)
+
+        try:
+            self.broker_info = await broker.connect()
+            self.push_event("INFO", f"Connected [{self.cfg.mode}] -> {self.cfg.exchange_segment}:{self.cfg.symbol} (ID={self.cfg.instrument_id})")
+        except Exception as exc:
+            self.push_event("ERROR", f"Broker connection error: {exc}. Falling back to PAUSED state.")
+            self.engine.state = BotState.PAUSED
+
+        self.preload_warmup_from_csv_if_available()
+
+        loop = asyncio.get_running_loop()
+        if self.cfg.mode in ("LIVE", "PAPER") and self.sahi_adapter and self.sahi_adapter.api is not None:
+            self.feed_runner = SahiFeedRunner(
+                sahi_adapter=self.sahi_adapter,
+                loop=loop,
+                on_tick=self.on_tick,
+                on_order_update=self.engine.on_broker_order_update,
+                on_status=self._set_feed_status,
+            )
+            self.feed_runner.start(self.cfg.instrument_id)
+        else:
+            self.feed_runner = SimulatorFeedRunner(
+                on_tick=self.on_tick,
+                on_status=self._set_feed_status,
+                timeframe_minutes=self.cfg.timeframe_minutes,
+            )
+            self.feed_runner.start()
+
+    async def shutdown(self) -> None:
+        if self.feed_runner is not None:
+            self.feed_runner.stop()
+
+    def _set_feed_status(self, status: str) -> None:
+        self.feed_status = status
+
+    async def on_tick(self, ts: datetime, ltp: float, volume_today: Optional[float]) -> None:
+        if self.engine is None:
+            return
+
+        await self.engine.on_tick(ltp, ts)
+
+        vol_delta = self.aggregator.compute_volume_delta(ts, volume_today, fallback_delta=100.0)
+        closed_df = self.aggregator.add_tick(ts, ltp, vol_delta)
+        if closed_df is not None and len(closed_df) >= self.cfg.min_history_bars:
+            await self._score_closed_candle(closed_df, ts)
+
+        await self.broadcast_state()
+
+    async def _score_closed_candle(self, closed_df: pd.DataFrame, ts: datetime) -> None:
+        feat_df = build_features(closed_df)
+        latest = feat_df[FEATURE_COLS].iloc[[-1]]
+        if latest.isna().any().any():
+            return
+
+        self.last_bar_time = closed_df.index[-1].strftime("%H:%M")
+
+        if self.long_model is not None:
+            self.last_long_prob = float(self.long_model.predict_proba(latest)[0, 1])
+        if self.short_model is not None:
+            self.last_short_prob = float(self.short_model.predict_proba(latest)[0, 1])
+
+        self.score_history.append(
+            {
+                "t": self.last_bar_time,
+                "long": round(self.last_long_prob * 100.0, 1),
+                "short": round(self.last_short_prob * 100.0, 1),
+            }
+        )
+
+        if self.long_model is not None and self.last_long_prob >= self.cfg.min_signal_prob:
+            await self.engine.on_signal("LONG", self.last_long_prob, ts)
+        elif (
+            self.cfg.allow_short
+            and self.short_model is not None
+            and self.last_short_prob >= self.cfg.min_signal_prob
+        ):
+            await self.engine.on_signal("SHORT", self.last_short_prob, ts)
+
+    def snapshot(self) -> dict:
+        eng = self.engine
+        pos = eng.position if eng else None
+        open_pos = None
+        if pos is not None:
+            open_pos = {
+                "symbol": pos.symbol,
+                "side": pos.side,
+                "qty": pos.qty,
+                "entry": round(pos.entry_price, 2),
+                "sl": round(pos.sl_price, 2),
+                "target": round(pos.target_price, 2),
+                "breakeven_locked": pos.breakeven_locked,
+                "signal_prob_pct": round(pos.signal_prob * 100.0, 1),
+                "entry_time": pos.entry_time.strftime("%H:%M:%S"),
+                "unrealized_pnl": eng.unrealized_pnl(),
+            }
+
+        return {
+            "server_time": datetime.now().strftime("%H:%M:%S"),
+            "mode": self.cfg.mode,
+            "feed_status": self.feed_status,
+            "bot_state": eng.state.value if eng else "INIT",
+            "ltp": round(eng.last_ltp, 2) if eng else 0.0,
+            "bars_loaded": len(self.aggregator.history),
+            "bars_required": self.cfg.min_history_bars,
+            "last_bar_time": self.last_bar_time,
+            "ml_scores": {
+                "long_pct": round(self.last_long_prob * 100.0, 2),
+                "short_pct": round(self.last_short_prob * 100.0, 2),
+                "threshold_pct": round(self.cfg.min_signal_prob * 100.0, 1),
+                "long_loaded": self.long_model is not None,
+                "short_loaded": self.short_model is not None,
+            },
+            "stats": {
+                "realized_pnl": eng.stats.realized_pnl if eng else 0.0,
+                "unrealized_pnl": eng.unrealized_pnl() if eng else 0.0,
+                "net_pnl": round((eng.stats.realized_pnl + eng.unrealized_pnl()), 2) if eng else 0.0,
+                "trades_taken": eng.stats.trades_taken if eng else 0,
+                "wins": eng.stats.wins if eng else 0,
+                "losses": eng.stats.losses if eng else 0,
+                "win_rate_pct": eng.stats.win_rate_pct if eng else 0.0,
+                "consecutive_losses": eng.stats.consecutive_losses if eng else 0,
+            },
+            "open_position": open_pos,
+            "config": self.cfg.to_public_dict(),
+            "candles": self.aggregator.get_recent_candles(limit=36),
+            "score_history": list(self.score_history)[-30:],
+            "trade_log": list(reversed(eng.stats.trade_log[-30:])) if eng else [],
+            "events": list(self.events)[:40],
+            "validation_report": self.validation_report,
+        }
+
+    async def broadcast_state(self) -> None:
+        if not self.ws_clients:
+            return
+        payload = json.dumps(self.snapshot())
+        dead = []
+        for ws in list(self.ws_clients):
+            try:
+                await ws.send_text(payload)
+            except Exception:
+                dead.append(ws)
+        for ws in dead:
+            self.ws_clients.discard(ws)
+
+
+runtime = BotRuntime()
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    await runtime.startup()
+    yield
+    await runtime.shutdown()
+
+
+app = FastAPI(title="Sahi ML Intraday Bot", lifespan=lifespan)
+
+
+@app.get("/", response_class=HTMLResponse)
+async def serve_dashboard():
+    html_path = PROJECT_ROOT / "web" / "index.html"
+    return HTMLResponse(html_path.read_text(encoding="utf-8"))
+
+
+@app.get("/api/state")
+async def get_state():
+    return runtime.snapshot()
+
+
+@app.websocket("/ws/live")
+async def ws_live(websocket: WebSocket):
+    await websocket.accept()
+    runtime.ws_clients.add(websocket)
+    try:
+        await websocket.send_text(json.dumps(runtime.snapshot()))
+        while True:
+            await websocket.receive_text()
+    except WebSocketDisconnect:
+        runtime.ws_clients.discard(websocket)
+    except Exception:
+        runtime.ws_clients.discard(websocket)
+
+
+@app.post("/api/bot/arm")
+async def arm_bot():
+    state = await runtime.engine.arm()
+    await runtime.broadcast_state()
+    return {"bot_state": state}
+
+
+@app.post("/api/bot/pause")
+async def pause_bot():
+    state = await runtime.engine.pause()
+    await runtime.broadcast_state()
+    return {"bot_state": state}
+
+
+@app.post("/api/bot/kill-switch")
+async def kill_switch():
+    state = await runtime.engine.trigger_kill_switch()
+    await runtime.broadcast_state()
+    return {"bot_state": state}
+
+
+@app.post("/api/bot/reset-kill-switch")
+async def reset_kill_switch():
+    state = await runtime.engine.reset_kill_switch()
+    await runtime.broadcast_state()
+    return {"bot_state": state}
+
+
+@app.post("/api/config")
+async def update_config(req: UpdateConfigRequest):
+    if runtime.engine.state == BotState.IN_POSITION:
+        raise HTTPException(status_code=409, detail="Cannot edit risk parameters while in an open position.")
+    updates = req.model_dump(exclude_none=True)
+    for k, v in updates.items():
+        setattr(runtime.cfg, k, v)
+    runtime.push_event("INFO", f"Updated discipline config: {updates}")
+    await runtime.broadcast_state()
+    return {"config": runtime.cfg.to_public_dict()}
+
+
+@app.get("/api/sahi/instruments")
+async def search_instruments(q: str = "", segment: Optional[str] = None):
+    results = await runtime.engine.broker.search_instruments(query=q, segment=segment, limit=25)
+    return {"instruments": results}
+
+
+@app.post("/api/sahi/select-instrument")
+async def select_instrument(req: SelectInstrumentRequest):
+    if runtime.engine.state == BotState.IN_POSITION:
+        raise HTTPException(status_code=409, detail="Close open position before switching instrument.")
+    runtime.cfg.exchange_segment = req.exchange_segment.upper()
+    runtime.cfg.symbol = req.symbol.upper()
+    runtime.cfg.qty = req.qty
+    if req.instrument_id:
+        runtime.cfg.instrument_id = req.instrument_id
+    if req.tick_size_inr:
+        runtime.cfg.tick_size_inr = req.tick_size_inr
+
+    runtime.aggregator = LiveCandleAggregator(timeframe_minutes=runtime.cfg.timeframe_minutes)
+    runtime.preload_warmup_from_csv_if_available()
+    if isinstance(runtime.feed_runner, SahiFeedRunner) and runtime.cfg.instrument_id > 0:
+        runtime.feed_runner.start(runtime.cfg.instrument_id)
+
+    runtime.push_event("INFO", f"Switched active instrument -> {runtime.cfg.exchange_segment}:{runtime.cfg.symbol} x{runtime.cfg.qty}")
+    await runtime.broadcast_state()
+    return {"config": runtime.cfg.to_public_dict()}
