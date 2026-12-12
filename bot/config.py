@@ -77,6 +77,28 @@ class BotConfig:
     force_square_off: time = time(15, 15)
     enforce_session_hours: bool = True
 
+    # Phase 2 Signal Quality & Anti-FOMO Filters (toggled via flags for A/B testing)
+    enable_volume_filter: bool = field(default_factory=lambda: _env_bool("ENABLE_VOLUME_FILTER", False))
+    min_vol_zscore: float = field(default_factory=lambda: float(os.getenv("MIN_VOL_ZSCORE", "-0.5")))
+
+    enable_trend_filter: bool = field(default_factory=lambda: _env_bool("ENABLE_TREND_FILTER", False))
+    min_ema_spread_atr: float = field(default_factory=lambda: float(os.getenv("MIN_EMA_SPREAD_ATR", "0.0")))
+
+    enable_anti_fomo_filter: bool = field(default_factory=lambda: _env_bool("ENABLE_ANTI_FOMO_FILTER", False))
+    max_dist_ema21_atr: float = field(default_factory=lambda: float(os.getenv("MAX_DIST_EMA21_ATR", "2.5")))
+    max_signal_candle_atr: float = field(default_factory=lambda: float(os.getenv("MAX_SIGNAL_CANDLE_ATR", "2.2")))
+    min_confirm_body_ratio: float = field(default_factory=lambda: float(os.getenv("MIN_CONFIRM_BODY_RATIO", "0.15")))
+
+    enable_reentry_guard: bool = field(default_factory=lambda: _env_bool("ENABLE_REENTRY_GUARD", False))
+    min_bars_after_sl: int = field(default_factory=lambda: int(os.getenv("MIN_BARS_AFTER_SL", "3")))
+
+    enable_spread_filter: bool = field(default_factory=lambda: _env_bool("ENABLE_SPREAD_FILTER", False))
+    max_spread_pct: float = field(default_factory=lambda: float(os.getenv("MAX_SPREAD_PCT", "0.0020")))
+    max_tick_staleness_sec: float = field(default_factory=lambda: float(os.getenv("MAX_TICK_STALENESS_SEC", "15.0")))
+
+    enable_dynamic_sizing: bool = field(default_factory=lambda: _env_bool("ENABLE_DYNAMIC_SIZING", False))
+    max_risk_per_trade_inr: float = field(default_factory=lambda: float(os.getenv("MAX_RISK_PER_TRADE_INR", "1000.0")))
+
     # Paths
     long_model_path: str = str(PROJECT_ROOT / "artifacts" / "lgbm_long.joblib")
     short_model_path: str = str(PROJECT_ROOT / "artifacts" / "lgbm_short.joblib")
@@ -114,4 +136,10 @@ class BotConfig:
             "no_new_entry_after": self.no_new_entry_after.strftime("%H:%M"),
             "force_square_off": self.force_square_off.strftime("%H:%M"),
             "enforce_session_hours": self.enforce_session_hours,
+            "enable_volume_filter": self.enable_volume_filter,
+            "enable_trend_filter": self.enable_trend_filter,
+            "enable_anti_fomo_filter": self.enable_anti_fomo_filter,
+            "enable_reentry_guard": self.enable_reentry_guard,
+            "enable_spread_filter": self.enable_spread_filter,
+            "enable_dynamic_sizing": self.enable_dynamic_sizing,
         }

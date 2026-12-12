@@ -16,6 +16,7 @@ from sklearn.model_selection import TimeSeriesSplit
 from bot.config import BotConfig
 from bot.features import FEATURE_COLS, build_features
 from bot.sahi_broker import from_paise, to_paise
+from bot.signal_filter import compute_position_qty, evaluate_signal_filters
 from bot.train_model import create_triple_barrier_labels, fit_calibrated_lgbm
 
 
@@ -41,6 +42,8 @@ class DailyGuardState:
     trades_taken: int = 0
     consecutive_losses: int = 0
     last_loss_time: Optional[datetime] = None
+    last_loss_side: Optional[str] = None
+    last_loss_bar_idx: Optional[int] = None
     halted: bool = False
 
 
@@ -59,16 +62,24 @@ class BacktestReport:
     sl_pct: float
     target_pct: float
     slippage_and_cost_pct: float
+    brokerage_per_order_inr: float
+    statutory_cost_pct: float
     max_long_prob_pct: float
     max_short_prob_pct: float
     total_trades: int
     wins: int
     losses: int
     win_rate_pct: float
+    gross_pnl_inr: float
+    total_fees_inr: float
     net_pnl_inr: float
     avg_pnl_inr: float
+    avg_win_inr: float
+    avg_loss_inr: float
+    expectancy_after_costs_inr: float
     profit_factor: Optional[float]
     max_drawdown_inr: float
+    longest_losing_streak: int
     daily_sharpe: Optional[float]
     exit_reasons: dict[str, int] = field(default_factory=dict)
     skipped_signals: dict[str, int] = field(default_factory=dict)
@@ -132,11 +143,17 @@ def _compute_metrics(
     skipped: dict[str, int],
 ) -> BacktestReport:
     total_trades = len(trades)
-    wins = sum(1 for t in trades if t["pnl"] >= 0)
-    losses = total_trades - wins
+    win_pnls = [t["pnl"] for t in trades if t["pnl"] >= 0]
+    loss_pnls = [t["pnl"] for t in trades if t["pnl"] < 0]
+    wins = len(win_pnls)
+    losses = len(loss_pnls)
     win_rate_pct = round((wins / total_trades) * 100.0, 2) if total_trades > 0 else 0.0
+    gross_pnl = round(sum(t.get("gross_pnl", t["pnl"]) for t in trades), 2)
+    total_fees = round(sum(t.get("fees_inr", 0.0) for t in trades), 2)
     net_pnl = round(sum(t["pnl"] for t in trades), 2)
     avg_pnl = round(net_pnl / total_trades, 2) if total_trades > 0 else 0.0
+    avg_win = round(float(np.mean(win_pnls)), 2) if win_pnls else 0.0
+    avg_loss = round(float(np.mean(loss_pnls)), 2) if loss_pnls else 0.0
 
     gross_win = sum(t["pnl"] for t in trades if t["pnl"] > 0)
     gross_loss = abs(sum(t["pnl"] for t in trades if t["pnl"] < 0))
@@ -145,6 +162,8 @@ def _compute_metrics(
     equity = 0.0
     peak = 0.0
     max_dd = 0.0
+    cur_streak = 0
+    longest_losing_streak = 0
     exit_reasons: dict[str, int] = {}
     daily_map: dict[str, dict] = {}
 
@@ -152,6 +171,11 @@ def _compute_metrics(
         equity += t["pnl"]
         peak = max(peak, equity)
         max_dd = max(max_dd, peak - equity)
+        if t["pnl"] < 0:
+            cur_streak += 1
+            longest_losing_streak = max(longest_losing_streak, cur_streak)
+        else:
+            cur_streak = 0
         r = t["reason"]
         exit_reasons[r] = exit_reasons.get(r, 0) + 1
 
@@ -187,16 +211,24 @@ def _compute_metrics(
         sl_pct=round(cfg.sl_pct * 100.0, 3),
         target_pct=round(cfg.target_pct * 100.0, 3),
         slippage_and_cost_pct=round(cfg.slippage_and_cost_pct * 100.0, 4),
+        brokerage_per_order_inr=round(cfg.brokerage_per_order_inr, 2),
+        statutory_cost_pct=round(cfg.statutory_cost_pct * 100.0, 4),
         max_long_prob_pct=round(max_long_prob * 100.0, 2),
         max_short_prob_pct=round(max_short_prob * 100.0, 2),
         total_trades=total_trades,
         wins=wins,
         losses=losses,
         win_rate_pct=win_rate_pct,
+        gross_pnl_inr=gross_pnl,
+        total_fees_inr=total_fees,
         net_pnl_inr=net_pnl,
         avg_pnl_inr=avg_pnl,
+        avg_win_inr=avg_win,
+        avg_loss_inr=avg_loss,
+        expectancy_after_costs_inr=avg_pnl,
         profit_factor=profit_factor,
         max_drawdown_inr=round(max_dd, 2),
+        longest_losing_streak=longest_losing_streak,
         daily_sharpe=daily_sharpe,
         exit_reasons=exit_reasons,
         skipped_signals=skipped,
@@ -225,6 +257,7 @@ def simulate_on_scored_bars(
     if df.empty:
         raise ValueError("Cannot backtest on an empty DataFrame.")
 
+    feat_df = build_features(df)
     opens = df["open"].to_numpy(dtype=float)
     highs = df["high"].to_numpy(dtype=float)
     lows = df["low"].to_numpy(dtype=float)
@@ -245,19 +278,24 @@ def simulate_on_scored_bars(
     trades: list[dict] = []
     skipped: dict[str, int] = {}
 
-    def _close_pos(exit_price: float, exit_ts: datetime, reason: str, apply_exit_slip: bool) -> None:
+    def _close_pos(exit_price: float, exit_ts: datetime, bar_idx: int, reason: str, apply_exit_slip: bool) -> None:
         nonlocal pos, guard
         assert pos is not None
         exit_side = "SHORT" if pos.side == "LONG" else "LONG"
         fill_exit = _apply_slippage(exit_price, exit_side, cfg.slippage_and_cost_pct) if apply_exit_slip else exit_price
         fill_exit = round(fill_exit, 2)
 
-        pnl = (
+        gross_pnl = (
             (fill_exit - pos.entry_price) * pos.qty
             if pos.side == "LONG"
             else (pos.entry_price - fill_exit) * pos.qty
         )
-        pnl = round(pnl, 2)
+        gross_pnl = round(gross_pnl, 2)
+        fees_inr = round(
+            (2.0 * cfg.brokerage_per_order_inr) + ((pos.entry_price + fill_exit) * pos.qty * cfg.statutory_cost_pct),
+            2,
+        )
+        pnl = round(gross_pnl - fees_inr, 2)
 
         if pos.entry_date == guard.day:
             guard.realized_pnl = round(guard.realized_pnl + pnl, 2)
@@ -266,6 +304,8 @@ def simulate_on_scored_bars(
             else:
                 guard.consecutive_losses += 1
                 guard.last_loss_time = exit_ts
+                guard.last_loss_side = pos.side
+                guard.last_loss_bar_idx = bar_idx
             if guard.realized_pnl <= -cfg.max_daily_loss_inr or guard.consecutive_losses >= cfg.max_consecutive_losses:
                 guard.halted = True
 
@@ -281,6 +321,8 @@ def simulate_on_scored_bars(
                 "final_sl": round(pos.sl_price, 2),
                 "target": round(pos.target_price, 2),
                 "breakeven_locked": pos.breakeven_locked,
+                "gross_pnl": gross_pnl,
+                "fees_inr": fees_inr,
                 "pnl": pnl,
                 "reason": reason,
             }
@@ -294,7 +336,7 @@ def simulate_on_scored_bars(
 
         # Force close overnight carryover on previous bar close before resetting daily state
         if pos is not None and cur_day != pos.entry_date:
-            _close_pos(closes[j - 1], timestamps[j - 1], "EOD_SQUARE_OFF", apply_exit_slip=True)
+            _close_pos(closes[j - 1], timestamps[j - 1], j - 1, "EOD_SQUARE_OFF", apply_exit_slip=True)
 
         if cur_day != guard.day:
             guard = DailyGuardState(day=cur_day)
@@ -303,17 +345,17 @@ def simulate_on_scored_bars(
         if pos is not None:
             # If this bar falls outside evaluated fold (walk-forward gap), exit cleanly at open
             if not eval_arr[j]:
-                _close_pos(opens[j], cur_ts, "FOLD_BOUNDARY_EXIT", apply_exit_slip=True)
+                _close_pos(opens[j], cur_ts, j, "FOLD_BOUNDARY_EXIT", apply_exit_slip=True)
             elif cfg.enforce_session_hours and cur_ts.time() >= cfg.force_square_off:
-                _close_pos(opens[j], cur_ts, "EOD_SQUARE_OFF", apply_exit_slip=True)
+                _close_pos(opens[j], cur_ts, j, "EOD_SQUARE_OFF", apply_exit_slip=True)
             else:
                 if pos.side == "LONG":
                     if lows[j] <= pos.sl_price:
                         sl_fill = min(pos.sl_price, opens[j])
-                        _close_pos(sl_fill, cur_ts, "SL_HIT", apply_exit_slip=False)
+                        _close_pos(sl_fill, cur_ts, j, "SL_HIT", apply_exit_slip=False)
                     elif highs[j] >= pos.target_price:
                         tp_fill = max(pos.target_price, opens[j])
-                        _close_pos(tp_fill, cur_ts, "TARGET_HIT", apply_exit_slip=True)
+                        _close_pos(tp_fill, cur_ts, j, "TARGET_HIT", apply_exit_slip=True)
                     else:
                         pos.highest_seen = max(pos.highest_seen, highs[j])
                         pos.lowest_seen = min(pos.lowest_seen, lows[j])
@@ -330,10 +372,10 @@ def simulate_on_scored_bars(
                 else:
                     if highs[j] >= pos.sl_price:
                         sl_fill = max(pos.sl_price, opens[j])
-                        _close_pos(sl_fill, cur_ts, "SL_HIT", apply_exit_slip=False)
+                        _close_pos(sl_fill, cur_ts, j, "SL_HIT", apply_exit_slip=False)
                     elif lows[j] <= pos.target_price:
                         tp_fill = min(pos.target_price, opens[j])
-                        _close_pos(tp_fill, cur_ts, "TARGET_HIT", apply_exit_slip=True)
+                        _close_pos(tp_fill, cur_ts, j, "TARGET_HIT", apply_exit_slip=True)
                     else:
                         pos.highest_seen = max(pos.highest_seen, highs[j])
                         pos.lowest_seen = min(pos.lowest_seen, lows[j])
@@ -379,7 +421,23 @@ def simulate_on_scored_bars(
             skipped[reason] = skipped.get(reason, 0) + 1
             continue
 
+        feat_row = feat_df.iloc[j]
+        if not feat_row[FEATURE_COLS].isna().any():
+            bars_since_loss = (j - guard.last_loss_bar_idx) if guard.last_loss_bar_idx is not None else None
+            decision = evaluate_signal_filters(
+                sig_side,
+                sig_prob,
+                feat_row,
+                cfg,
+                bars_since_last_loss=bars_since_loss,
+                last_loss_side=guard.last_loss_side,
+            )
+            if not decision.allowed:
+                skipped[decision.reason] = skipped.get(decision.reason, 0) + 1
+                continue
+
         entry_fill = round(_apply_slippage(opens[j + 1], sig_side, cfg.slippage_and_cost_pct), 2)
+        trade_qty = compute_position_qty(entry_fill, cfg)
         if sig_side == "LONG":
             sl_px = _snap(entry_fill * (1.0 - cfg.sl_pct), cfg.tick_size_inr)
             tgt_px = _snap(entry_fill * (1.0 + cfg.target_pct), cfg.tick_size_inr)
@@ -390,7 +448,7 @@ def simulate_on_scored_bars(
         guard.trades_taken += 1
         pos = BacktestPosition(
             side=sig_side,
-            qty=cfg.qty,
+            qty=trade_qty,
             entry_price=entry_fill,
             sl_price=sl_px,
             target_price=tgt_px,
@@ -402,7 +460,7 @@ def simulate_on_scored_bars(
         )
 
     if pos is not None:
-        _close_pos(closes[-1], timestamps[-1], "END_OF_DATA", apply_exit_slip=True)
+        _close_pos(closes[-1], timestamps[-1], n - 1, "END_OF_DATA", apply_exit_slip=True)
 
     valid_long = p_long[eval_arr & ~np.isnan(p_long)]
     valid_short = p_short[eval_arr & ~np.isnan(p_short)]
@@ -538,12 +596,23 @@ def print_backtest_report(rep: BacktestReport) -> None:
     print(f"Bars           : {rep.evaluated_bars} evaluated / {rep.total_bars} total")
     print(
         f"Config         : Threshold={rep.threshold_pct:.1f}% | Qty={rep.qty} | "
-        f"SL={rep.sl_pct:.2f}% | TGT={rep.target_pct:.2f}% | Slip={rep.slippage_and_cost_pct:.3f}% | AllowShort={rep.allow_short}"
+        f"SL={rep.sl_pct:.2f}% | TGT={rep.target_pct:.2f}% | Slip={rep.slippage_and_cost_pct:.3f}% | "
+        f"Brok={rep.brokerage_per_order_inr:.1f}/ord | Stat={rep.statutory_cost_pct:.3f}% | AllowShort={rep.allow_short}"
     )
     print(f"Max ML Probs   : LONG={rep.max_long_prob_pct:.2f}% | SHORT={rep.max_short_prob_pct:.2f}%")
     print(f"Trades         : {rep.total_trades} (Wins={rep.wins}, Losses={rep.losses}, WinRate={rep.win_rate_pct:.2f}%)")
-    print(f"Net PnL        : {rep.net_pnl_inr:+.2f} INR | Avg/Trade={rep.avg_pnl_inr:+.2f} INR")
-    print(f"Profit Factor  : {rep.profit_factor if rep.profit_factor is not None else 'N/A'} | Max Drawdown={rep.max_drawdown_inr:.2f} INR | Daily Sharpe={rep.daily_sharpe if rep.daily_sharpe is not None else 'N/A'}")
+    print(
+        f"PnL (INR)      : Gross={rep.gross_pnl_inr:+.2f} | Fees={rep.total_fees_inr:.2f} | "
+        f"Net={rep.net_pnl_inr:+.2f} | Expectancy/Trade={rep.expectancy_after_costs_inr:+.2f}"
+    )
+    print(
+        f"Win/Loss (INR) : AvgWin={rep.avg_win_inr:+.2f} | AvgLoss={rep.avg_loss_inr:+.2f} | "
+        f"Profit Factor={rep.profit_factor if rep.profit_factor is not None else 'N/A'}"
+    )
+    print(
+        f"Risk           : Max Drawdown={rep.max_drawdown_inr:.2f} INR | "
+        f"Longest Losing Streak={rep.longest_losing_streak} | Daily Sharpe={rep.daily_sharpe if rep.daily_sharpe is not None else 'N/A'}"
+    )
     if rep.exit_reasons:
         print(f"Exit Reasons   : {rep.exit_reasons}")
     if rep.skipped_signals:
@@ -566,6 +635,13 @@ def main() -> None:
     parser.add_argument("--sl-pct", type=float, default=None, help="Override SL_PCT (decimal, e.g. 0.004)")
     parser.add_argument("--target-pct", type=float, default=None, help="Override TARGET_PCT (decimal, e.g. 0.005)")
     parser.add_argument("--horizon", type=int, default=12, help="Triple-barrier horizon for walk-forward mode")
+    parser.add_argument("--enable-volume-filter", action="store_true", help="Enable low-volume chop filter")
+    parser.add_argument("--enable-trend-filter", action="store_true", help="Enable EMA spread trend-alignment filter")
+    parser.add_argument("--enable-anti-fomo", action="store_true", help="Enable anti-FOMO extension and candle confirmation filter")
+    parser.add_argument("--enable-reentry-guard", action="store_true", help="Enable same-direction post-loss bar cooldown")
+    parser.add_argument("--enable-all-filters", action="store_true", help="Enable all Phase 2 CSV signal filters")
+    parser.add_argument("--enable-dynamic-sizing", action="store_true", help="Enable stop-distance risk sizing")
+    parser.add_argument("--no-fees", action="store_true", help="Zero brokerage and statutory fees (keeps slippage)")
     parser.add_argument("--out-json", default="artifacts/backtest_report.json", help="Path to write JSON report")
     args = parser.parse_args()
 
@@ -580,6 +656,19 @@ def main() -> None:
         cfg.sl_pct = args.sl_pct
     if args.target_pct is not None:
         cfg.target_pct = args.target_pct
+    if args.enable_volume_filter or args.enable_all_filters:
+        cfg.enable_volume_filter = True
+    if args.enable_trend_filter or args.enable_all_filters:
+        cfg.enable_trend_filter = True
+    if args.enable_anti_fomo or args.enable_all_filters:
+        cfg.enable_anti_fomo_filter = True
+    if args.enable_reentry_guard or args.enable_all_filters:
+        cfg.enable_reentry_guard = True
+    if args.enable_dynamic_sizing:
+        cfg.enable_dynamic_sizing = True
+    if args.no_fees:
+        cfg.brokerage_per_order_inr = 0.0
+        cfg.statutory_cost_pct = 0.0
 
     df = pd.read_csv(args.csv, parse_dates=["datetime"]).set_index("datetime").sort_index()
     required = {"open", "high", "low", "close", "volume"}

@@ -20,6 +20,7 @@ from bot.candle_aggregator import LiveCandleAggregator
 from bot.config import PROJECT_ROOT, BotConfig, now_ist
 from bot.execution_engine import BotState, ExecutionEngine
 from bot.features import FEATURE_COLS, build_features
+from bot.signal_filter import compute_position_qty, evaluate_signal_filters
 from bot.sahi_broker import (
     PaperBrokerAdapter,
     SahiBrokerAdapter,
@@ -258,14 +259,46 @@ class BotRuntime:
             }
         )
 
+        sig_side: Optional[str] = None
+        sig_prob = 0.0
         if self.long_model is not None and self.last_long_prob >= self.cfg.min_signal_prob:
-            await self.engine.on_signal("LONG", self.last_long_prob, ts)
+            sig_side = "LONG"
+            sig_prob = self.last_long_prob
         elif (
             self.cfg.allow_short
             and self.short_model is not None
             and self.last_short_prob >= self.cfg.min_signal_prob
         ):
-            await self.engine.on_signal("SHORT", self.last_short_prob, ts)
+            sig_side = "SHORT"
+            sig_prob = self.last_short_prob
+
+        if sig_side is None:
+            return
+
+        bars_since_loss: Optional[int] = None
+        if self.engine.stats.last_loss_time is not None:
+            bars_since_loss = max(
+                0, int((ts - self.engine.stats.last_loss_time).total_seconds() // (self.cfg.timeframe_minutes * 60))
+            )
+        tick_age = (time.monotonic() - self._last_tick_mono) if self._last_tick_mono > 0 else None
+
+        decision = evaluate_signal_filters(
+            sig_side,
+            sig_prob,
+            latest.iloc[0],
+            self.cfg,
+            bars_since_last_loss=bars_since_loss,
+            last_loss_side=self.engine.stats.last_loss_side,
+            spread_pct=self.last_spread_pct,
+            tick_age_sec=tick_age,
+        )
+        if not decision.allowed:
+            self.push_event("INFO", f"Signal FILTERED ({sig_side}): {decision.reason} [{decision.details}]")
+            return
+
+        qty_override = compute_position_qty(float(closed_df["close"].iloc[-1]), self.cfg)
+        self.push_event("INFO", f"Signal PASSED ({sig_side}): {decision.details} qty={qty_override}")
+        await self.engine.on_signal(sig_side, sig_prob, ts, qty_override=qty_override)
 
     def snapshot(self) -> dict:
         eng = self.engine

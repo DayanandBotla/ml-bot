@@ -174,6 +174,8 @@ def test_backtest_conservative_tiebreak_and_daily_guardrails():
         breakeven_trigger_pct=0.008,
         trail_step_pct=0.004,
         slippage_and_cost_pct=0.0,
+        brokerage_per_order_inr=0.0,
+        statutory_cost_pct=0.0,
         max_consecutive_losses=1,
         cooldown_seconds_after_loss=0,
         enforce_session_hours=True,
