@@ -6,10 +6,13 @@ import random
 import threading
 import time
 from abc import ABC, abstractmethod
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Awaitable, Callable, Optional
 
-from bot.config import BotConfig
+import pandas as pd
+
+from bot.config import IST, BotConfig, now_ist
 
 log = logging.getLogger("sahi_broker")
 
@@ -35,10 +38,19 @@ def from_paise(paise_val: int | float | None) -> float:
     return round(float(paise_val) / 100.0, 2)
 
 
+@dataclass
+class MarketFillResult:
+    order_id: str
+    fill_price_inr: float
+    filled_qty: int
+
+
 # ---------------------------------------------------------------------------
 # Broker Interface
 # ---------------------------------------------------------------------------
 class BrokerAdapter(ABC):
+    is_live: bool = False
+
     @abstractmethod
     async def connect(self) -> dict:
         """Authenticate and resolve instrument metadata (instrument_id, lot_size, tick_size)."""
@@ -46,6 +58,13 @@ class BrokerAdapter(ABC):
     @abstractmethod
     async def place_market_order(self, exchange_segment: str, symbol: str, side: str, qty: int, product: str) -> tuple[str, float]:
         """Place market order and verify fill. Returns (order_id, actual_fill_price_inr)."""
+
+    async def place_market_order_verified(
+        self, exchange_segment: str, symbol: str, side: str, qty: int, product: str
+    ) -> MarketFillResult:
+        """Place market order and return fill price alongside actual filled qty."""
+        oid, px = await self.place_market_order(exchange_segment, symbol, side, qty, product)
+        return MarketFillResult(order_id=oid, fill_price_inr=px, filled_qty=qty)
 
     @abstractmethod
     async def place_sl_order(
@@ -76,6 +95,24 @@ class BrokerAdapter(ABC):
     @abstractmethod
     async def search_instruments(self, query: str, segment: Optional[str] = None, limit: int = 25) -> list[dict]:
         """Search scrip master for UI symbol picker."""
+
+    async def get_order_status(self, order_id: str) -> Optional[dict]:
+        """Return normalized order status dict for reconciliation, or None if unavailable."""
+        return None
+
+    async def get_open_positions(self) -> list[dict]:
+        """Return open broker positions (net_qty != 0)."""
+        return []
+
+    async def get_open_orders(self) -> list[dict]:
+        """Return open/partially-filled broker orders."""
+        return []
+
+    async def get_historical_candles(
+        self, instrument_id: int, timeframe_minutes: int, bars: int = 120
+    ) -> pd.DataFrame:
+        """Fetch recent closed OHLCV candles for indicator warm-up."""
+        return pd.DataFrame()
 
 
 # ---------------------------------------------------------------------------
@@ -160,6 +197,13 @@ class PaperBrokerAdapter(BrokerAdapter):
         q = query.strip().upper()
         return [d for d in demo if (not q or q in d["symbol"]) and (not segment or d["segment"] == segment.upper())][:limit]
 
+    async def get_historical_candles(
+        self, instrument_id: int, timeframe_minutes: int, bars: int = 120
+    ) -> pd.DataFrame:
+        if self.sahi_reader is not None:
+            return await self.sahi_reader.get_historical_candles(instrument_id, timeframe_minutes, bars=bars)
+        return pd.DataFrame()
+
 
 # ---------------------------------------------------------------------------
 # Live Sahi Broker Adapter (Official `sahiapi` Python SDK)
@@ -171,13 +215,51 @@ class SahiBrokerAdapter(BrokerAdapter):
       - Prices sent/received as integer PAISE, snapped to tick size.
       - Quantities sent as integer UNITS (multiples of lot_size for F&O).
       - Order writes require a registered static IP on your Sahi account.
-      - Verifies order fill via `get_order_detail` after `place_order`.
+      - Verifies order fill via `get_order_detail` / `get_trade_list_for_order` after `place_order`.
     """
+
+    is_live: bool = True
 
     def __init__(self, cfg: BotConfig):
         self.cfg = cfg
         self.api = None
         self._instruments_cache: list[dict] = []
+        self._instruments_cache_day: Optional[object] = None
+
+    @staticmethod
+    def _extract_order_id(resp: dict) -> str:
+        order_ids = resp.get("order_ids")
+        if isinstance(order_ids, list) and order_ids:
+            if len(order_ids) > 1:
+                log.warning("[SAHI] place_order returned %d order_ids (%s); tracking primary id %s", len(order_ids), order_ids, order_ids[0])
+            return str(order_ids[0])
+        if resp.get("order_id"):
+            return str(resp["order_id"])
+        raise RuntimeError(f"Sahi place_order response missing order_ids: {resp}")
+
+    def _validate_order_qty(self, qty: int) -> None:
+        if qty <= 0:
+            raise ValueError(f"Order qty must be positive, got {qty}")
+        if self.cfg.lot_size > 1 and qty % self.cfg.lot_size != 0:
+            raise ValueError(f"Order qty={qty} must be a multiple of lot_size={self.cfg.lot_size} for {self.cfg.symbol}")
+        if self.cfg.freeze_quantity > 0 and qty > self.cfg.freeze_quantity:
+            raise ValueError(
+                f"Order qty={qty} exceeds freeze_quantity={self.cfg.freeze_quantity} for {self.cfg.symbol}"
+            )
+
+    def _resolve_fill_details(self, order_id: str, detail: Optional[dict] = None) -> tuple[int, float]:
+        """Extract (filled_qty, avg_fill_price_inr) from trades list or order detail."""
+        d = detail if detail is not None else self.api.get_order_detail(order_id)
+        trades_resp = self.api.get_trade_list_for_order(order_id)
+        trades = trades_resp.get("trades") or []
+        if trades:
+            total_qty = sum(int(t.get("qty", 0)) for t in trades)
+            if total_qty > 0:
+                weighted = sum(int(t.get("qty", 0)) * int(t.get("price", 0)) for t in trades) / total_qty
+                return total_qty, from_paise(weighted)
+        filled_qty = int(d.get("filled_qty") or d.get("traded_qty") or 0)
+        avg_paise = d.get("average_price") or d.get("avg_price") or d.get("price") or 0
+        return filled_qty, from_paise(avg_paise)
 
     def _authenticate_sync(self):
         from sahiapi import SahiAPI
@@ -207,12 +289,21 @@ class SahiBrokerAdapter(BrokerAdapter):
         tick_str = row.get("tick_size") or "0.05"
         self.cfg.tick_size_inr = float(tick_str)
         lot_size = int(row.get("lot_size") or 1)
+        freeze_qty = int(row.get("freeze_quantity") or 0)
+        self.cfg.lot_size = lot_size
+        self.cfg.freeze_quantity = freeze_qty
         if self.cfg.qty % lot_size != 0:
             log.warning(
                 "Configured qty=%d is not a multiple of lot_size=%d for %s. Adjusting to %d.",
                 self.cfg.qty, lot_size, self.cfg.symbol, lot_size,
             )
             self.cfg.qty = lot_size
+        if freeze_qty > 0 and self.cfg.qty > freeze_qty:
+            log.warning(
+                "Configured qty=%d exceeds freeze_quantity=%d for %s. Clamping to %d.",
+                self.cfg.qty, freeze_qty, self.cfg.symbol, freeze_qty - (freeze_qty % lot_size),
+            )
+            self.cfg.qty = max(lot_size, freeze_qty - (freeze_qty % lot_size))
 
         return {
             "broker": "SAHI",
@@ -222,7 +313,7 @@ class SahiBrokerAdapter(BrokerAdapter):
             "instrument_id": self.cfg.instrument_id,
             "lot_size": lot_size,
             "tick_size_inr": self.cfg.tick_size_inr,
-            "freeze_quantity": row.get("freeze_quantity"),
+            "freeze_quantity": freeze_qty,
         }
 
     async def connect(self) -> dict:
@@ -230,9 +321,10 @@ class SahiBrokerAdapter(BrokerAdapter):
 
     def _place_and_verify_market_sync(
         self, exchange_segment: str, symbol: str, side: str, qty: int, product: str
-    ) -> tuple[str, float]:
+    ) -> MarketFillResult:
         from sahiapi import SahiAPI
 
+        self._validate_order_qty(qty)
         txn = SahiAPI.TXN_TYPE_BUY if side == "LONG" else SahiAPI.TXN_TYPE_SELL
         resp = self.api.place_order(
             exchange_segment=exchange_segment,
@@ -245,34 +337,55 @@ class SahiBrokerAdapter(BrokerAdapter):
             price=0,
             market_protection=-1,
         )
-        order_id = str(resp["order_id"])
+        order_id = self._extract_order_id(resp)
 
+        filled_qty = 0
         fill_price_inr = 0.0
-        for _ in range(8):
-            time.sleep(0.35)
-            detail = self.api.get_order_detail(order_id)
-            status = str(detail.get("status", "")).upper()
-            avg_paise = detail.get("average_price") or detail.get("avg_price") or detail.get("price") or 0
-            if status in ("COMPLETED", "COMPLETE", "TRADED", "FILLED"):
-                fill_price_inr = from_paise(avg_paise)
+        last_status = ""
+        last_detail: dict = {}
+
+        for _ in range(10):
+            time.sleep(0.3)
+            last_detail = self.api.get_order_detail(order_id)
+            last_status = str(last_detail.get("status", "")).upper()
+            if last_status in ("COMPLETED", "COMPLETE", "TRADED", "FILLED"):
+                filled_qty, fill_price_inr = self._resolve_fill_details(order_id, last_detail)
+                if filled_qty <= 0:
+                    filled_qty = int(qty)
                 break
-            if status in ("REJECTED", "CANCELLED"):
-                reason = detail.get("rejection_reason") or "Unknown broker rejection"
-                raise RuntimeError(f"Sahi order {order_id} {status}: {reason}")
+            if last_status in ("REJECTED", "CANCELLED"):
+                filled_qty, fill_price_inr = self._resolve_fill_details(order_id, last_detail)
+                if filled_qty > 0 and fill_price_inr > 0:
+                    log.warning("[SAHI] Order %s %s with partial fill=%d @ %.2f", order_id, last_status, filled_qty, fill_price_inr)
+                    break
+                reason = last_detail.get("rejection_reason") or "Unknown broker rejection"
+                raise RuntimeError(f"Sahi order {order_id} {last_status}: {reason}")
 
-        if fill_price_inr <= 0:
-            trades_resp = self.api.get_trade_list_for_order(order_id)
-            trades = trades_resp.get("trades") or []
-            if trades:
-                total_qty = sum(int(t.get("qty", 0)) for t in trades)
-                if total_qty > 0:
-                    weighted = sum(int(t.get("qty", 0)) * int(t.get("price", 0)) for t in trades) / total_qty
-                    fill_price_inr = from_paise(weighted)
+        if last_status not in ("COMPLETED", "COMPLETE", "TRADED", "FILLED", "REJECTED", "CANCELLED"):
+            # Order still Open / OpenPartial / PartialFilled after polling window: cancel remainder first.
+            try:
+                self.api.cancel_order(order_id)
+                time.sleep(0.25)
+            except Exception as cancel_exc:
+                log.warning("[SAHI] Cancel remainder failed for %s: %s", order_id, cancel_exc)
+            last_detail = self.api.get_order_detail(order_id)
+            filled_qty, fill_price_inr = self._resolve_fill_details(order_id, last_detail)
+            if filled_qty <= 0 or fill_price_inr <= 0:
+                raise RuntimeError(f"Sahi order {order_id} timed out ({last_status}) with 0 filled qty.")
 
-        log.info("[SAHI] MARKET %s %s:%s x%d -> oid=%s fill=%.2f", side, exchange_segment, symbol, qty, order_id, fill_price_inr)
-        return order_id, fill_price_inr
+        log.info(
+            "[SAHI] MARKET %s %s:%s req=%d filled=%d -> oid=%s fill=%.2f",
+            side, exchange_segment, symbol, qty, filled_qty, order_id, fill_price_inr,
+        )
+        return MarketFillResult(order_id=order_id, fill_price_inr=fill_price_inr, filled_qty=filled_qty)
 
     async def place_market_order(self, exchange_segment: str, symbol: str, side: str, qty: int, product: str) -> tuple[str, float]:
+        res = await self.place_market_order_verified(exchange_segment, symbol, side, qty, product)
+        return res.order_id, res.fill_price_inr
+
+    async def place_market_order_verified(
+        self, exchange_segment: str, symbol: str, side: str, qty: int, product: str
+    ) -> MarketFillResult:
         return await asyncio.to_thread(self._place_and_verify_market_sync, exchange_segment, symbol, side, qty, product)
 
     def _place_sl_sync(
@@ -280,6 +393,7 @@ class SahiBrokerAdapter(BrokerAdapter):
     ) -> str:
         from sahiapi import SahiAPI
 
+        self._validate_order_qty(qty)
         txn = SahiAPI.TXN_TYPE_BUY if side == "LONG" else SahiAPI.TXN_TYPE_SELL
         trigger_paise = to_paise(trigger_price_inr, tick_size_inr)
 
@@ -295,14 +409,14 @@ class SahiBrokerAdapter(BrokerAdapter):
             trigger_price=trigger_paise,
             market_protection=-1,
         )
-        sl_order_id = str(resp["order_id"])
+        sl_order_id = self._extract_order_id(resp)
 
-        time.sleep(0.4)
+        time.sleep(0.35)
         detail = self.api.get_order_detail(sl_order_id)
         if str(detail.get("status", "")).upper() == "REJECTED":
             raise RuntimeError(f"Sahi SL order rejected: {detail.get('rejection_reason')}")
 
-        log.info("[SAHI] SL-MKT %s %s:%s trigger=%d paise (oid=%s)", side, exchange_segment, symbol, trigger_paise, sl_order_id)
+        log.info("[SAHI] SL-MKT %s %s:%s x%d trigger=%d paise (oid=%s)", side, exchange_segment, symbol, qty, trigger_paise, sl_order_id)
         return sl_order_id
 
     async def place_sl_order(
@@ -335,9 +449,84 @@ class SahiBrokerAdapter(BrokerAdapter):
         log.info("[SAHI] CANCEL %s", order_id)
         return True
 
+    def _get_order_status_sync(self, order_id: str) -> dict:
+        detail = self.api.get_order_detail(order_id)
+        filled_qty, avg_px = self._resolve_fill_details(order_id, detail)
+        return {
+            "order_id": str(detail.get("order_id") or order_id),
+            "status": str(detail.get("status") or "").upper(),
+            "filled_qty": filled_qty,
+            "avg_price_inr": avg_px,
+        }
+
+    async def get_order_status(self, order_id: str) -> Optional[dict]:
+        if self.api is None:
+            return None
+        return await asyncio.to_thread(self._get_order_status_sync, order_id)
+
+    def _get_open_positions_sync(self) -> list[dict]:
+        resp = self.api.get_positions()
+        rows = resp.get("positions") or []
+        return [r for r in rows if int(r.get("net_qty") or 0) != 0]
+
+    async def get_open_positions(self) -> list[dict]:
+        if self.api is None:
+            return []
+        return await asyncio.to_thread(self._get_open_positions_sync)
+
+    def _get_open_orders_sync(self) -> list[dict]:
+        resp = self.api.get_order_list()
+        rows = resp.get("orders") or []
+        return [r for r in rows if str(r.get("status") or "").upper() in ("OPEN", "OPENPARTIAL", "PARTIALFILLED")]
+
+    async def get_open_orders(self) -> list[dict]:
+        if self.api is None:
+            return []
+        return await asyncio.to_thread(self._get_open_orders_sync)
+
+    def _get_historical_candles_sync(self, instrument_id: int, timeframe_minutes: int, bars: int) -> pd.DataFrame:
+        size_map = {1: "1m", 3: "3m", 5: "5m", 15: "15m", 30: "30m", 60: "1h"}
+        size = size_map.get(timeframe_minutes, "5m")
+        end_dt = datetime.now(IST)
+        # Look back enough calendar days to cover weekends/holidays and still get >= `bars` candles
+        lookback_days = max(7, (bars * timeframe_minutes) // 250 + 5)
+        start_dt = end_dt - timedelta(days=lookback_days)
+        candles = self.api.get_candle_history(
+            instrument_id=instrument_id,
+            size=size,
+            from_ms=int(start_dt.timestamp() * 1000),
+            to_ms=int(end_dt.timestamp() * 1000),
+        )
+        if not candles:
+            return pd.DataFrame()
+        rows = []
+        for c in candles[-bars:]:
+            ts_ms, o_p, h_p, l_p, c_p, vol = c[:6]
+            dt_ist = datetime.fromtimestamp(ts_ms / 1000.0, tz=IST).replace(tzinfo=None)
+            rows.append(
+                {
+                    "datetime": dt_ist,
+                    "open": from_paise(o_p),
+                    "high": from_paise(h_p),
+                    "low": from_paise(l_p),
+                    "close": from_paise(c_p),
+                    "volume": float(vol),
+                }
+            )
+        return pd.DataFrame(rows).set_index("datetime").sort_index()
+
+    async def get_historical_candles(
+        self, instrument_id: int, timeframe_minutes: int, bars: int = 120
+    ) -> pd.DataFrame:
+        if self.api is None or instrument_id <= 0:
+            return pd.DataFrame()
+        return await asyncio.to_thread(self._get_historical_candles_sync, instrument_id, timeframe_minutes, bars)
+
     def _search_sync(self, query: str, segment: Optional[str], limit: int) -> list[dict]:
-        if not self._instruments_cache and self.api is not None:
-            self._instruments_cache = self.api.get_instruments()
+        today = now_ist().date()
+        if (not self._instruments_cache or self._instruments_cache_day != today) and self.api is not None:
+            self._instruments_cache = self.api.get_instruments(refresh=(self._instruments_cache_day is not None))
+            self._instruments_cache_day = today
         q = query.strip().upper()
         seg = segment.strip().upper() if segment else None
         out = []
@@ -356,6 +545,7 @@ class SahiBrokerAdapter(BrokerAdapter):
                     "segment": row["segment"],
                     "lot_size": int(row.get("lot_size") or 1),
                     "tick_size": str(row.get("tick_size") or "0.05"),
+                    "freeze_quantity": int(row.get("freeze_quantity") or 0),
                     "expiry_date": row.get("expiry_date") or "",
                 }
             )
@@ -384,12 +574,18 @@ class SahiFeedRunner:
         on_tick: Callable[[datetime, float, Optional[float]], Awaitable[None]],
         on_order_update: Callable[[dict], Awaitable[None]],
         on_status: Callable[[str], None],
+        on_spread: Optional[Callable[[float], None]] = None,
+        on_error: Optional[Callable[[str], None]] = None,
+        on_order_reconnect: Optional[Callable[[], Awaitable[None]]] = None,
     ):
         self.sahi = sahi_adapter
         self.loop = loop
         self.on_tick = on_tick
         self.on_order_update = on_order_update
         self.on_status = on_status
+        self.on_spread = on_spread
+        self.on_error = on_error
+        self.on_order_reconnect = on_order_reconnect
         self._stop_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._active_feed = None
@@ -429,14 +625,30 @@ class SahiFeedRunner:
                         ltp_paise = data.get("last_trade_price")
                         if ltp_paise is not None:
                             ltp_inr = from_paise(ltp_paise)
+                            if self.on_spread is not None:
+                                buys = data.get("best_buys") or []
+                                sells = data.get("best_sells") or []
+                                if buys and sells and ltp_inr > 0:
+                                    bid = from_paise(buys[0].get("price"))
+                                    ask = from_paise(sells[0].get("price"))
+                                    if bid > 0 and ask >= bid:
+                                        self.on_spread((ask - bid) / ltp_inr)
                             vol_today = data.get("volume_today")
-                            ts = datetime.now()
+                            ltt = data.get("last_trade_time")
+                            if isinstance(ltt, (int, float)) and ltt > 0:
+                                sec = ltt / 1000.0 if ltt > 1e12 else float(ltt)
+                                ts = datetime.fromtimestamp(sec, tz=IST).replace(tzinfo=None)
+                            else:
+                                ts = now_ist()
                             asyncio.run_coroutine_threadsafe(
                                 self.on_tick(ts, ltp_inr, float(vol_today) if vol_today is not None else None),
                                 self.loop,
                             )
                     elif t_type == "error":
-                        log.error("Sahi tick stream error: %s", data)
+                        msg = f"Sahi tick stream error: {data}"
+                        log.error(msg)
+                        if self.on_error is not None:
+                            self.on_error(msg)
 
                 def _handle_order(order: dict, meta: dict):
                     asyncio.run_coroutine_threadsafe(self.on_order_update(order), self.loop)
@@ -444,8 +656,10 @@ class SahiFeedRunner:
                 def _handle_order_connect():
                     self.on_status("CONNECTED")
                     log.info("Sahi order-update stream connected (reconciling open orders).")
+                    if self.on_order_reconnect is not None:
+                        asyncio.run_coroutine_threadsafe(self.on_order_reconnect(), self.loop)
 
-                feed.subscribe_quote([instrument_id], on_data_received=_handle_tick)
+                feed.subscribe_depth([instrument_id], on_data_received=_handle_tick)
                 feed.subscribe_order_updates(on_data_received=_handle_order, on_connect=_handle_order_connect)
                 self.on_status("CONNECTED")
                 backoff = 2
@@ -458,6 +672,8 @@ class SahiFeedRunner:
                     self.sahi._authenticate_sync()
                 except Exception as auth_err:
                     log.error("Re-authentication failed: %s", auth_err)
+                    if self.on_error is not None:
+                        self.on_error(f"Sahi re-auth failed: {auth_err}")
                     time.sleep(min(backoff, 30))
                     backoff = min(backoff * 2, 30)
             except Exception as exc:
@@ -465,6 +681,8 @@ class SahiFeedRunner:
                     break
                 log.error("Sahi feed error (%s). Reconnecting in %ds...", exc, backoff)
                 self.on_status("RECONNECTING")
+                if self.on_error is not None:
+                    self.on_error(f"Sahi feed error: {exc}")
                 time.sleep(backoff)
                 backoff = min(backoff * 2, 30)
 
@@ -502,7 +720,7 @@ class SimulatorFeedRunner:
         regime = 1
         ticks_in_regime = 0
 
-        sim_ts = datetime.now().replace(hour=9, minute=26, second=0, microsecond=0)
+        sim_ts = now_ist().replace(hour=9, minute=26, second=0, microsecond=0)
 
         try:
             while True:

@@ -49,6 +49,8 @@ class SelectInstrumentRequest(BaseModel):
     qty: int = Field(ge=1)
     instrument_id: Optional[int] = None
     tick_size_inr: Optional[float] = None
+    lot_size: Optional[int] = Field(None, ge=1)
+    freeze_quantity: Optional[int] = Field(None, ge=0)
 
 
 class BotRuntime:
@@ -346,9 +348,20 @@ async def search_instruments(q: str = "", segment: Optional[str] = None):
 async def select_instrument(req: SelectInstrumentRequest):
     if runtime.engine.state == BotState.IN_POSITION:
         raise HTTPException(status_code=409, detail="Close open position before switching instrument.")
+    lot_size = req.lot_size or 1
+    if req.qty % lot_size != 0:
+        raise HTTPException(status_code=422, detail=f"qty={req.qty} must be a multiple of lot_size={lot_size}.")
+    if req.freeze_quantity and req.freeze_quantity > 0 and req.qty > req.freeze_quantity:
+        raise HTTPException(
+            status_code=422,
+            detail=f"qty={req.qty} exceeds freeze_quantity={req.freeze_quantity}.",
+        )
     runtime.cfg.exchange_segment = req.exchange_segment.upper()
     runtime.cfg.symbol = req.symbol.upper()
     runtime.cfg.qty = req.qty
+    runtime.cfg.lot_size = lot_size
+    if req.freeze_quantity is not None:
+        runtime.cfg.freeze_quantity = req.freeze_quantity
     if req.instrument_id:
         runtime.cfg.instrument_id = req.instrument_id
     if req.tick_size_inr:

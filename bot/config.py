@@ -2,8 +2,16 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass, field
-from datetime import time
+from datetime import datetime, time
 from pathlib import Path
+from zoneinfo import ZoneInfo
+
+IST = ZoneInfo("Asia/Kolkata")
+
+
+def now_ist() -> datetime:
+    """Return current wall-clock time in IST as a naive datetime matching market hours."""
+    return datetime.now(IST).replace(tzinfo=None)
 
 try:
     from dotenv import load_dotenv
@@ -38,6 +46,8 @@ class BotConfig:
     product: str = field(default_factory=lambda: os.getenv("SAHI_PRODUCT", "I").upper())  # I = Intraday, M = Margin, C = CNC
     tick_size_inr: float = field(default_factory=lambda: float(os.getenv("SAHI_TICK_SIZE_INR", "0.05")))
     instrument_id: int = 0  # Resolved from Sahi Scrip Master on startup
+    lot_size: int = 1
+    freeze_quantity: int = 0  # 0 = unbounded / unknown
 
     # Candle & Model Parameters
     timeframe_minutes: int = field(default_factory=lambda: int(os.getenv("TIMEFRAME_MINUTES", "5")))
