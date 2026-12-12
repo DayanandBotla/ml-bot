@@ -3,9 +3,10 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import time
 from collections import deque
 from contextlib import asynccontextmanager
-from datetime import datetime
+from datetime import datetime, time as dt_time
 from pathlib import Path
 from typing import Optional
 
@@ -16,7 +17,7 @@ from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field
 
 from bot.candle_aggregator import LiveCandleAggregator
-from bot.config import PROJECT_ROOT, BotConfig
+from bot.config import PROJECT_ROOT, BotConfig, now_ist
 from bot.execution_engine import BotState, ExecutionEngine
 from bot.features import FEATURE_COLS, build_features
 from bot.sahi_broker import (
@@ -72,10 +73,15 @@ class BotRuntime:
         self.sahi_adapter: Optional[SahiBrokerAdapter] = None
         self.feed_runner = None
         self.engine: Optional[ExecutionEngine] = None
+        self.last_spread_pct: Optional[float] = None
+        self._last_tick_mono: float = 0.0
+        self._stale_warned: bool = False
+        self._last_broadcast_mono: float = 0.0
+        self._watchdog_task: Optional[asyncio.Task] = None
 
     def push_event(self, level: str, message: str) -> None:
         self.events.appendleft(
-            {"time": datetime.now().strftime("%H:%M:%S"), "level": level, "msg": message}
+            {"time": now_ist().strftime("%H:%M:%S"), "level": level, "msg": message}
         )
 
     def load_models(self) -> None:
@@ -94,12 +100,24 @@ class BotRuntime:
         if Path(self.cfg.validation_report_path).exists():
             self.validation_report = json.loads(Path(self.cfg.validation_report_path).read_text(encoding="utf-8"))
 
-    def preload_warmup_from_csv_if_available(self) -> None:
+    async def preload_warmup(self, broker) -> None:
         sample_csv = PROJECT_ROOT / "data" / "sample_5m.csv"
         if self.cfg.mode == "SIMULATOR" and sample_csv.exists():
             df = pd.read_csv(sample_csv, parse_dates=["datetime"]).set_index("datetime").sort_index()
             loaded = self.aggregator.preload_history(df.tail(80))
             self.push_event("INFO", f"Preloaded {loaded} warm-up bars for instant simulator ML scoring.")
+        elif self.cfg.mode in ("LIVE", "PAPER") and self.cfg.instrument_id > 0:
+            try:
+                hist = await broker.get_historical_candles(
+                    self.cfg.instrument_id, self.cfg.timeframe_minutes, bars=120
+                )
+                if not hist.empty:
+                    cur_bucket = self.aggregator._bucket(now_ist())
+                    closed = hist[hist.index < cur_bucket]
+                    loaded = self.aggregator.preload_history(closed)
+                    self.push_event("INFO", f"Preloaded {loaded} closed Sahi candles for instant warm-up.")
+            except Exception as exc:
+                self.push_event("WARN", f"Historical warm-up fetch skipped ({exc}); collecting live bars.")
 
     async def startup(self) -> None:
         self.load_models()
@@ -119,11 +137,12 @@ class BotRuntime:
         try:
             self.broker_info = await broker.connect()
             self.push_event("INFO", f"Connected [{self.cfg.mode}] -> {self.cfg.exchange_segment}:{self.cfg.symbol} (ID={self.cfg.instrument_id})")
+            await self.engine.reconcile_broker_state()
         except Exception as exc:
             self.push_event("ERROR", f"Broker connection error: {exc}. Falling back to PAUSED state.")
             self.engine.state = BotState.PAUSED
 
-        self.preload_warmup_from_csv_if_available()
+        await self.preload_warmup(broker)
 
         loop = asyncio.get_running_loop()
         if self.cfg.mode in ("LIVE", "PAPER") and self.sahi_adapter and self.sahi_adapter.api is not None:
@@ -133,6 +152,9 @@ class BotRuntime:
                 on_tick=self.on_tick,
                 on_order_update=self.engine.on_broker_order_update,
                 on_status=self._set_feed_status,
+                on_spread=self._set_spread,
+                on_error=lambda msg: self.push_event("ERROR", msg),
+                on_order_reconnect=self.engine.reconcile_broker_state,
             )
             self.feed_runner.start(self.cfg.instrument_id)
         else:
@@ -143,25 +165,77 @@ class BotRuntime:
             )
             self.feed_runner.start()
 
+        self._watchdog_task = asyncio.create_task(self._watchdog_loop())
+
     async def shutdown(self) -> None:
+        if self._watchdog_task and not self._watchdog_task.done():
+            self._watchdog_task.cancel()
         if self.feed_runner is not None:
             self.feed_runner.stop()
 
     def _set_feed_status(self, status: str) -> None:
         self.feed_status = status
 
+    def _set_spread(self, spread_pct: float) -> None:
+        self.last_spread_pct = spread_pct
+
+    async def _watchdog_loop(self) -> None:
+        try:
+            while True:
+                await asyncio.sleep(1.0)
+                if self.engine is None:
+                    continue
+                ist_now = now_ist()
+
+                # Close quiet forming candles on schedule even when no tick arrives in the new bar
+                flushed_df = self.aggregator.flush_if_due(ist_now)
+                if flushed_df is not None and len(flushed_df) >= self.cfg.min_history_bars:
+                    await self._score_closed_candle(flushed_df, ist_now)
+                    await self.broadcast_state(force=True)
+
+                # Enforce EOD square-off even if the tick feed stalls
+                if (
+                    self.engine.state == BotState.IN_POSITION
+                    and self.cfg.enforce_session_hours
+                    and ist_now.time() >= self.cfg.force_square_off
+                    and self.engine.last_ltp > 0
+                ):
+                    await self.engine.on_tick(self.engine.last_ltp, ist_now)
+                    await self.broadcast_state(force=True)
+
+                # Stale-feed watchdog during live market hours
+                if (
+                    self.cfg.mode in ("LIVE", "PAPER")
+                    and self._last_tick_mono > 0
+                    and dt_time(9, 15) <= ist_now.time() <= dt_time(15, 25)
+                ):
+                    age = time.monotonic() - self._last_tick_mono
+                    if age > 15.0 and not self._stale_warned:
+                        self._stale_warned = True
+                        self.feed_status = "STALE_FEED"
+                        self.push_event("WARN", f"Tick feed stale for {age:.0f}s during market hours.")
+                        await self.broadcast_state(force=True)
+        except asyncio.CancelledError:
+            pass
+
     async def on_tick(self, ts: datetime, ltp: float, volume_today: Optional[float]) -> None:
         if self.engine is None:
             return
 
+        self._last_tick_mono = time.monotonic()
+        if self._stale_warned:
+            self._stale_warned = False
+            self.feed_status = "CONNECTED"
+
         await self.engine.on_tick(ltp, ts)
 
-        vol_delta = self.aggregator.compute_volume_delta(ts, volume_today, fallback_delta=100.0)
+        vol_delta = self.aggregator.compute_volume_delta(ts, volume_today, fallback_delta=0.0)
         closed_df = self.aggregator.add_tick(ts, ltp, vol_delta)
-        if closed_df is not None and len(closed_df) >= self.cfg.min_history_bars:
+        closed_now = closed_df is not None and len(closed_df) >= self.cfg.min_history_bars
+        if closed_now:
             await self._score_closed_candle(closed_df, ts)
 
-        await self.broadcast_state()
+        await self.broadcast_state(force=closed_now)
 
     async def _score_closed_candle(self, closed_df: pd.DataFrame, ts: datetime) -> None:
         feat_df = build_features(closed_df)
@@ -212,7 +286,7 @@ class BotRuntime:
             }
 
         return {
-            "server_time": datetime.now().strftime("%H:%M:%S"),
+            "server_time": now_ist().strftime("%H:%M:%S"),
             "mode": self.cfg.mode,
             "feed_status": self.feed_status,
             "bot_state": eng.state.value if eng else "INIT",
@@ -246,9 +320,13 @@ class BotRuntime:
             "validation_report": self.validation_report,
         }
 
-    async def broadcast_state(self) -> None:
+    async def broadcast_state(self, force: bool = False) -> None:
         if not self.ws_clients:
             return
+        now_m = time.monotonic()
+        if not force and (now_m - self._last_broadcast_mono) < 0.15:
+            return
+        self._last_broadcast_mono = now_m
         payload = json.dumps(self.snapshot())
         dead = []
         for ws in list(self.ws_clients):
@@ -368,7 +446,7 @@ async def select_instrument(req: SelectInstrumentRequest):
         runtime.cfg.tick_size_inr = req.tick_size_inr
 
     runtime.aggregator = LiveCandleAggregator(timeframe_minutes=runtime.cfg.timeframe_minutes)
-    runtime.preload_warmup_from_csv_if_available()
+    await runtime.preload_warmup(runtime.engine.broker)
     if isinstance(runtime.feed_runner, SahiFeedRunner) and runtime.cfg.instrument_id > 0:
         runtime.feed_runner.start(runtime.cfg.instrument_id)
 

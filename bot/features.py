@@ -74,13 +74,13 @@ def build_features(df: pd.DataFrame) -> pd.DataFrame:
     out["ema9_slope_atr"] = (ema9 - ema9.shift(3)) / atr
     out["ema_spread_atr"] = (ema9 - ema21) / atr
 
-    # 5. Intraday VWAP (Resets daily at midnight/session change)
+    # 5. Intraday VWAP (Resets daily at midnight/session change; guards zero-volume opening bars)
     typical_price = (out["high"] + out["low"] + out["close"]) / 3.0
     tp_vol = typical_price * out["volume"]
     day_key = out.index.date
     cum_tp_vol = tp_vol.groupby(day_key).cumsum()
-    cum_vol = out["volume"].groupby(day_key).cumsum().clip(lower=eps)
-    vwap = cum_tp_vol / cum_vol
+    cum_vol = out["volume"].groupby(day_key).cumsum()
+    vwap = np.where(cum_vol > 0.0, cum_tp_vol / cum_vol.clip(lower=eps), typical_price)
     out["dist_vwap_atr"] = (out["close"] - vwap) / atr
 
     # 6. Wilder RSI-14

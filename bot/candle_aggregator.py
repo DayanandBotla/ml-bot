@@ -67,6 +67,8 @@ class LiveCandleAggregator:
         closed_df: Optional[pd.DataFrame] = None
 
         if self.current_bar is None:
+            if self.history and bucket <= self.history[-1]["datetime"]:
+                return None
             self.current_bar = {
                 "datetime": bucket,
                 "open": float(price),
@@ -96,6 +98,18 @@ class LiveCandleAggregator:
             self.current_bar["volume"] += max(0.0, float(volume_delta))
 
         return closed_df
+
+    def flush_if_due(self, now_ts: datetime) -> Optional[pd.DataFrame]:
+        """Close the forming candle once wall-clock time crosses into the next bucket (quiet-bar protection)."""
+        if self.current_bar is None:
+            return None
+        if self._bucket(now_ts) <= self.current_bar["datetime"]:
+            return None
+        if not self.history or self.history[-1]["datetime"] < self.current_bar["datetime"]:
+            self.history.append(self.current_bar)
+            self.history = self.history[-self.max_bars :]
+        self.current_bar = None
+        return pd.DataFrame(self.history).set_index("datetime")
 
     def get_recent_candles(self, limit: int = 40) -> list[dict]:
         """Returns recent closed bars + live forming bar for UI chart rendering."""

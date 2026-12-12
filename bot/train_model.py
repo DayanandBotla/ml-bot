@@ -148,7 +148,8 @@ def train_single_side(
     print(f"\n=== Purged Walk-Forward Audit [{side}] | Samples: {len(dataset)} | Base WinRate: {y.mean():.2%} ===")
     for fold, (train_idx, val_idx) in enumerate(tscv.split(X), start=1):
         cal_split = int(len(train_idx) * 0.8)
-        tr_i, cal_i = train_idx[:cal_split], train_idx[cal_split:]
+        tr_end = max(1, cal_split - horizon_bars)
+        tr_i, cal_i = train_idx[:tr_end], train_idx[cal_split:]
 
         calibrated = fit_calibrated_lgbm(X.iloc[tr_i], y.iloc[tr_i], X.iloc[cal_i], y.iloc[cal_i])
 
@@ -181,7 +182,8 @@ def train_single_side(
         )
 
     split_pt = int(len(X) * 0.85)
-    final_model = fit_calibrated_lgbm(X.iloc[:split_pt], y.iloc[:split_pt], X.iloc[split_pt:], y.iloc[split_pt:])
+    final_tr_end = max(1, split_pt - horizon_bars)
+    final_model = fit_calibrated_lgbm(X.iloc[:final_tr_end], y.iloc[:final_tr_end], X.iloc[split_pt:], y.iloc[split_pt:])
 
     Path(out_model_path).parent.mkdir(parents=True, exist_ok=True)
     joblib.dump(

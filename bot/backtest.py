@@ -507,7 +507,8 @@ def run_walk_forward_backtest(
 
     for train_i, val_i in tscv.split(X):
         cal_split = int(len(train_i) * 0.8)
-        tr_i, cal_i = train_i[:cal_split], train_i[cal_split:]
+        tr_end = max(1, cal_split - horizon_bars)
+        tr_i, cal_i = train_i[:tr_end], train_i[cal_split:]
 
         m_long = fit_calibrated_lgbm(X.iloc[tr_i], y_long.iloc[tr_i], X.iloc[cal_i], y_long.iloc[cal_i])
         val_dates = X.index[val_i]
