@@ -422,3 +422,19 @@ def test_spot_mode_exits_on_spot_levels_and_time_stop():
         assert eng2.position is None and eng2.stats.trade_log[-1]["reason"] == "TIME_STOP"
 
     asyncio.run(_run())
+
+
+# ---------------------------------------------------------------- H2: EV gate
+def test_ev_gate_raises_threshold_to_break_even():
+    cfg = _cfg(min_signal_prob=0.35, sl_pct=0.002, target_pct=0.003, ev_cost_pct=0.0002, ev_margin=0.02)
+    assert abs(cfg.breakeven_prob() - 0.44) < 1e-9
+    assert abs(cfg.entry_threshold() - 0.46) < 1e-9
+    cfg.enable_ev_gate = False
+    assert cfg.entry_threshold() == 0.35
+
+    async def _run():
+        eng = ExecutionEngine(_cfg(min_signal_prob=0.35, sl_pct=0.002, target_pct=0.003), FakeLiveBroker())
+        assert await eng.on_signal("LONG", 0.40, T0) is False  # below break-even: skipped
+        assert await eng.on_signal("LONG", 0.47, T0) is True
+
+    asyncio.run(_run())

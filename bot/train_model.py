@@ -155,7 +155,7 @@ def train_single_side(
 
         probs = calibrated.predict_proba(X.iloc[val_idx])[:, 1]
         y_val = y.iloc[val_idx]
-        preds = (probs >= cfg.min_signal_prob).astype(int)
+        preds = (probs >= cfg.entry_threshold()).astype(int)
         trades = int(preds.sum())
         win_rate = float(precision_score(y_val, preds, zero_division=0)) if trades > 0 else None
         auc = float(roc_auc_score(y_val, probs)) if y_val.nunique() > 1 else None
@@ -178,7 +178,7 @@ def train_single_side(
         wr_str = f"{win_rate:.2%}" if win_rate is not None else "N/A (0 trades)"
         print(
             f"  Fold {fold} | ValBars={len(val_idx):4d} | AUC={auc or 0:.3f} | "
-            f"Trades(>={cfg.min_signal_prob:.0%})={trades:3d} | OOS WinRate={wr_str}"
+            f"Trades(>={cfg.entry_threshold():.0%})={trades:3d} | OOS WinRate={wr_str}"
         )
 
     split_pt = int(len(X) * 0.85)
@@ -204,7 +204,8 @@ def train_single_side(
         "side": side,
         "rows": int(len(dataset)),
         "base_win_rate_pct": round(float(y.mean()) * 100.0, 2),
-        "threshold_pct": round(cfg.min_signal_prob * 100.0, 1),
+        "threshold_pct": round(cfg.entry_threshold() * 100.0, 1),
+        "breakeven_prob_pct": round(cfg.breakeven_prob() * 100.0, 1),
         "sl_pct": round(cfg.sl_pct * 100.0, 3),
         "target_pct": round(cfg.target_pct * 100.0, 3),
         "folds": folds_report,

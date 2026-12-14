@@ -111,8 +111,8 @@ def _can_open_trade(
         return False, "Daily kill switch active"
     if side == "SHORT" and not cfg.allow_short:
         return False, "SHORT disabled"
-    if prob < cfg.min_signal_prob:
-        return False, "Below probability threshold"
+    if prob < cfg.entry_threshold():
+        return False, "Below EV/probability threshold"
     if cfg.enforce_session_hours:
         t = entry_ts.time()
         if t < cfg.trade_start or t > cfg.no_new_entry_after:
@@ -207,7 +207,7 @@ def _compute_metrics(
         total_bars=int(len(df)),
         evaluated_bars=int(evaluated_bars),
         trading_days=len(all_days),
-        threshold_pct=round(cfg.min_signal_prob * 100.0, 2),
+        threshold_pct=round(cfg.entry_threshold() * 100.0, 2),
         allow_short=cfg.allow_short,
         qty=cfg.qty,
         sl_pct=round(cfg.sl_pct * 100.0, 3),
@@ -416,10 +416,10 @@ def simulate_on_scored_bars(
         sig_side: Optional[str] = None
         sig_prob = 0.0
 
-        if not np.isnan(lp) and lp >= cfg.min_signal_prob:
+        if not np.isnan(lp) and lp >= cfg.entry_threshold():
             sig_side = "LONG"
             sig_prob = float(lp)
-        elif cfg.allow_short and not np.isnan(sp) and sp >= cfg.min_signal_prob:
+        elif cfg.allow_short and not np.isnan(sp) and sp >= cfg.entry_threshold():
             sig_side = "SHORT"
             sig_prob = float(sp)
 

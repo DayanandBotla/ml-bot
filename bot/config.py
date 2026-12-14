@@ -75,6 +75,12 @@ class BotConfig:
     min_history_bars: int = 60
     min_signal_prob: float = field(default_factory=lambda: float(os.getenv("MIN_SIGNAL_PROB", "0.80")))
     allow_short: bool = field(default_factory=lambda: _env_bool("ALLOW_SHORT", False))
+    # H2: never take a trade whose calibrated win probability is below break-even after costs.
+    # p_min = (SL + cost) / (TARGET + SL) + EV_MARGIN, using the label's spot SL/TARGET and EV_COST_PCT, the
+    # round-trip cost expressed as a fraction of the signal instrument's price.
+    enable_ev_gate: bool = field(default_factory=lambda: _env_bool("ENABLE_EV_GATE", True))
+    ev_cost_pct: float = field(default_factory=lambda: float(os.getenv("EV_COST_PCT", "0.0002")))
+    ev_margin: float = field(default_factory=lambda: float(os.getenv("EV_MARGIN", "0.02")))
 
     # Strict Risk & Trade Geometry (fractional decimals: 0.0040 == 0.40%)
     sl_pct: float = field(default_factory=lambda: float(os.getenv("SL_PCT", "0.0040")))
@@ -149,6 +155,19 @@ class BotConfig:
     # LIVE needs an explicit second switch so a typo in BOT_MODE can never place real orders.
     live_confirmed: bool = field(default_factory=lambda: os.getenv("BOT_CONFIRM_LIVE", "") == "I_UNDERSTAND_REAL_ORDERS")
 
+    def breakeven_prob(self) -> float:
+        """Calibrated win probability at which expected value after costs is zero (label payoff)."""
+        denom = self.target_pct + self.sl_pct
+        if denom <= 0:
+            return 1.0
+        return (self.sl_pct + self.ev_cost_pct) / denom
+
+    def entry_threshold(self) -> float:
+        """Probability a signal must reach: the configured threshold, raised to break-even + margin (H2)."""
+        if not self.enable_ev_gate:
+            return self.min_signal_prob
+        return max(self.min_signal_prob, min(0.99, self.breakeven_prob() + self.ev_margin))
+
     def to_public_dict(self) -> dict:
         return {
             "mode": self.mode,
@@ -160,6 +179,9 @@ class BotConfig:
             "tick_size_inr": self.tick_size_inr,
             "timeframe_minutes": self.timeframe_minutes,
             "min_signal_prob": round(self.min_signal_prob, 4),
+            "entry_threshold": round(self.entry_threshold(), 4),
+            "breakeven_prob": round(self.breakeven_prob(), 4),
+            "enable_ev_gate": self.enable_ev_gate,
             "allow_short": self.allow_short,
             "sl_pct": round(self.sl_pct, 5),
             "target_pct": round(self.target_pct, 5),

@@ -377,13 +377,13 @@ class BotRuntime:
 
         sig_side: Optional[str] = None
         sig_prob = 0.0
-        if self.long_model is not None and self.last_long_prob >= self.cfg.min_signal_prob:
+        if self.long_model is not None and self.last_long_prob >= self.cfg.entry_threshold():
             sig_side = "LONG"
             sig_prob = self.last_long_prob
         elif (
             self.cfg.allow_short
             and self.short_model is not None
-            and self.last_short_prob >= self.cfg.min_signal_prob
+            and self.last_short_prob >= self.cfg.entry_threshold()
         ):
             sig_side = "SHORT"
             sig_prob = self.last_short_prob
@@ -513,7 +513,7 @@ class BotRuntime:
             "ml_scores": {
                 "long_pct": round(self.last_long_prob * 100.0, 2),
                 "short_pct": round(self.last_short_prob * 100.0, 2),
-                "threshold_pct": round(self.cfg.min_signal_prob * 100.0, 1),
+                "threshold_pct": round(self.cfg.entry_threshold() * 100.0, 1),
                 "long_loaded": self.long_model is not None,
                 "short_loaded": self.short_model is not None,
             },

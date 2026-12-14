@@ -233,8 +233,9 @@ class ExecutionEngine:
             return False, f"State is {self.state.value}"
         if side == "SHORT" and not self.cfg.allow_short:
             return False, "SHORT trades disabled in config"
-        if prob < self.cfg.min_signal_prob:
-            return False, f"Score {prob:.1%} < threshold {self.cfg.min_signal_prob:.1%}"
+        thr = self.cfg.entry_threshold()
+        if prob < thr:
+            return False, f"Score {prob:.1%} < threshold {thr:.1%} (break-even {self.cfg.breakeven_prob():.1%})"
         if self.cfg.enforce_session_hours:
             if now.time() < self.cfg.trade_start or now.time() > self.cfg.no_new_entry_after:
                 return False, f"Outside session window ({self.cfg.trade_start.strftime('%H:%M')}-{self.cfg.no_new_entry_after.strftime('%H:%M')})"
