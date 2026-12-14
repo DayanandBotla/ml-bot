@@ -63,6 +63,7 @@ class Position:
     breakeven_locked: bool = False
     last_sl_modify_monotonic: float = 0.0
     sl_breach_since_monotonic: float = 0.0
+    last_sl_status_check_monotonic: float = 0.0
 
 
 @dataclass
@@ -658,6 +659,15 @@ class ExecutionEngine:
         mono = time.monotonic()
         if pos.sl_breach_since_monotonic <= 0.0:
             pos.sl_breach_since_monotonic = mono
+        # H8: at most one status poll per SL_STATUS_POLL_SEC while price sits beyond the stop; the
+        # order-update stream reports the fill sooner anyway. Polling every tick caused 429s under the lock.
+        if (
+            pos.last_sl_status_check_monotonic > 0.0
+            and mono - pos.last_sl_status_check_monotonic < self.cfg.sl_status_poll_sec
+            and mono - pos.sl_breach_since_monotonic < self.cfg.sl_fallback_sec
+        ):
+            return
+        pos.last_sl_status_check_monotonic = mono
         try:
             st = await self.broker.get_order_status(pos.sl_order_id)
         except Exception as exc:

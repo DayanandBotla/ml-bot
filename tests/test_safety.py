@@ -313,3 +313,25 @@ def test_feed_runner_surfaces_handler_exceptions():
 
     asyncio.run(_run())
     assert errors and "model exploded" in errors[0]
+
+
+# ---------------------------------------------------------------- H8: throttled SL polling
+def test_sl_status_polling_is_throttled_beyond_stop():
+    async def _run():
+        broker = FakeLiveBroker(fill_price=100.0)
+        calls = {"n": 0}
+        orig = broker.get_order_status
+
+        async def counting(oid):
+            calls["n"] += 1
+            return await orig(oid)
+
+        broker.get_order_status = counting
+        eng = ExecutionEngine(_cfg(sl_fallback_sec=60.0, sl_status_poll_sec=1.0), broker)
+        assert await eng.on_signal("LONG", 0.9, T0)
+        for i in range(25):  # burst of ticks beyond the 85.00 stop
+            await eng.on_tick(84.0, T0 + timedelta(seconds=i))
+        assert calls["n"] == 1
+        assert eng.position is not None  # still waiting on the broker SL-LMT
+
+    asyncio.run(_run())

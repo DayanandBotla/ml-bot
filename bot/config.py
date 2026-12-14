@@ -84,6 +84,7 @@ class BotConfig:
     sl_limit_buffer_pct: float = field(default_factory=lambda: float(os.getenv("SL_LIMIT_BUFFER_PCT", "0.02")))
     sl_limit_buffer_ticks: int = field(default_factory=lambda: int(os.getenv("SL_LIMIT_BUFFER_TICKS", "3")))
     sl_fallback_sec: float = field(default_factory=lambda: float(os.getenv("SL_FALLBACK_SEC", "3.0")))
+    sl_status_poll_sec: float = field(default_factory=lambda: float(os.getenv("SL_STATUS_POLL_SEC", "1.0")))
 
     # Daily Discipline Guardrails
     max_trades_per_day: int = field(default_factory=lambda: int(os.getenv("MAX_TRADES_PER_DAY", "4")))
