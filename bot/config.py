@@ -56,6 +56,8 @@ class BotConfig:
     signal_instrument_id: int = field(default_factory=lambda: int(os.getenv("SAHI_SIGNAL_INSTRUMENT_ID", "0")))
     option_strike_offset_steps: int = field(default_factory=lambda: int(os.getenv("OPTION_STRIKE_OFFSET_STEPS", "0")))
     option_min_dte_days: int = field(default_factory=lambda: int(os.getenv("OPTION_MIN_DTE_DAYS", "0")))
+    # M8: what to do on expiry day. NEXT_EXPIRY (default) never buys a 0-DTE contract; ALLOW keeps 0-DTE.
+    expiry_day_policy: str = field(default_factory=lambda: os.getenv("EXPIRY_DAY_POLICY", "NEXT_EXPIRY").strip().upper())
     option_sl_pct: float = field(default_factory=lambda: float(os.getenv("OPTION_SL_PCT", "0.15")))
     option_target_pct: float = field(default_factory=lambda: float(os.getenv("OPTION_TARGET_PCT", "0.25")))
     option_breakeven_trigger_pct: float = field(default_factory=lambda: float(os.getenv("OPTION_BREAKEVEN_TRIGGER_PCT", "0.12")))
@@ -170,6 +172,12 @@ class BotConfig:
             return 1.0
         return (self.sl_pct + self.ev_cost_pct) / denom
 
+    def effective_min_dte_days(self) -> int:
+        """M8: minimum days-to-expiry for the option bought, after the expiry-day policy."""
+        if self.expiry_day_policy == "ALLOW":
+            return max(0, self.option_min_dte_days)
+        return max(1, self.option_min_dte_days)
+
     def entry_threshold(self) -> float:
         """Probability a signal must reach: the configured threshold, raised to break-even + margin (H2)."""
         if not self.enable_ev_gate:
@@ -188,6 +196,7 @@ class BotConfig:
             "timeframe_minutes": self.timeframe_minutes,
             "min_signal_prob": round(self.min_signal_prob, 4),
             "entry_threshold": round(self.entry_threshold(), 4),
+            "expiry_day_policy": self.expiry_day_policy,
             "breakeven_prob": round(self.breakeven_prob(), 4),
             "enable_ev_gate": self.enable_ev_gate,
             "allow_short": self.allow_short,

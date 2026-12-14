@@ -723,3 +723,9 @@ def test_m5_daily_loss_counts_open_trade():
         assert eng.stats.trade_log[-1]["reason"] == "DAILY_LOSS_LIMIT"
 
     asyncio.run(_run())
+
+
+def test_m8_expiry_day_policy():
+    assert _cfg(option_min_dte_days=0).effective_min_dte_days() == 1
+    assert _cfg(option_min_dte_days=0, expiry_day_policy="ALLOW").effective_min_dte_days() == 0
+    assert _cfg(option_min_dte_days=3).effective_min_dte_days() == 3

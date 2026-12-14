@@ -553,7 +553,7 @@ class BotRuntime:
                 self.cfg.signal_instrument_id,
                 opt_type,
                 strike_offset_steps=self.cfg.option_strike_offset_steps,
-                min_dte_days=self.cfg.option_min_dte_days,
+                min_dte_days=self.cfg.effective_min_dte_days(),
             )
         except Exception as exc:
             self._jr_set(jr, "SKIPPED", f"option chain resolve failed: {exc}")
