@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Callable, Optional
 
 from bot.config import BotConfig, now_ist
-from bot.costs import trade_costs_inr
+from bot.costs import breakeven_stop_price, trade_costs_inr
 from bot.state_store import dump_state, load_state, rebuild_position, rebuild_stats
 from bot.sahi_broker import BrokerAdapter, MarketFillResult, OrderStateUnknown, PaperBrokerAdapter, from_paise, to_paise
 
@@ -231,6 +231,12 @@ class ExecutionEngine:
         self, entry_price: float, exit_price: float, qty: int, side: str = "LONG", segment: str = "", symbol: str = ""
     ) -> float:
         return trade_costs_inr(self.cfg, side, entry_price, exit_price, qty, segment=segment, symbol=symbol)
+
+    def _breakeven_price(self, pos: Position, tick_sz: float) -> float:
+        # M3: the lock must cover round-trip costs, otherwise a "breakeven" exit is a net loss
+        return breakeven_stop_price(
+            self.cfg, pos.side, pos.entry_price, pos.qty, tick_sz, segment=pos.exchange_segment, symbol=pos.symbol
+        )
 
     def _can_open_trade(self, now: datetime, side: str, prob: float) -> tuple[bool, str]:
         if self.state != BotState.FLAT:
@@ -688,8 +694,8 @@ class ExecutionEngine:
 
                 gain_pct = (pos.highest_seen - pos.entry_price) / pos.entry_price
                 if not pos.breakeven_locked and gain_pct >= be_trigger:
-                    new_sl = self._snap(pos.entry_price * (1.0 + self.cfg.slippage_and_cost_pct), tick_sz)
-                    if new_sl > pos.sl_price:
+                    new_sl = self._breakeven_price(pos, tick_sz)
+                    if pos.sl_price < new_sl < ltp:
                         if await self._safe_modify_sl(pos, new_sl, now_mono, tag="BREAKEVEN_LOCK"):
                             pos.breakeven_locked = True
                 elif pos.breakeven_locked:
@@ -708,8 +714,8 @@ class ExecutionEngine:
 
                 gain_pct = (pos.entry_price - pos.lowest_seen) / pos.entry_price
                 if not pos.breakeven_locked and gain_pct >= be_trigger:
-                    new_sl = self._snap(pos.entry_price * (1.0 - self.cfg.slippage_and_cost_pct), tick_sz)
-                    if new_sl < pos.sl_price:
+                    new_sl = self._breakeven_price(pos, tick_sz)
+                    if ltp < new_sl < pos.sl_price:
                         if await self._safe_modify_sl(pos, new_sl, now_mono, tag="BREAKEVEN_LOCK"):
                             pos.breakeven_locked = True
                 elif pos.breakeven_locked:
@@ -893,6 +899,8 @@ class ExecutionEngine:
             "entry_slippage_inr": "" if entry_slip is None else round(entry_slip, 2),
             "exit": round(exit_price, 2),
             "initial_sl": round(pos.entry_price * (1 - pos.sl_pct) if pos.side == "LONG" else pos.entry_price * (1 + pos.sl_pct), 2),
+            # M3: outcome in R (net P&L / initial rupee risk), comparable across premiums and sizes
+            "r_multiple": round(pnl / (pos.entry_price * pos.sl_pct * pos.qty), 3) if pos.sl_pct > 0 and pos.qty > 0 else "",
             "spot_entry": round(pos.spot_entry, 2),
             "spot_exit": round(self.last_spot, 2) if self.last_spot > 0 else "",
             "mfe_per_unit": round(mfe, 2),

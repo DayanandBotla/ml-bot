@@ -643,3 +643,33 @@ def test_m2_sl_covers_broker_net_qty():
         assert broker.sl_orders[0]["qty"] == 130
 
     asyncio.run(_run())
+
+
+# ---------------------------------------------------------------------------
+# M3: breakeven covers costs
+# ---------------------------------------------------------------------------
+def test_m3_breakeven_stop_covers_costs():
+    from bot.costs import breakeven_stop_price, trade_costs_inr
+
+    cfg = _cfg(cost_model="ITEMIZED", brokerage_per_order_inr=20.0)
+    be = breakeven_stop_price(cfg, "LONG", 150.0, 130, 0.05, segment="NFO", symbol="NIFTY26DEC24500CE")
+    net = (be - 150.0) * 130 - trade_costs_inr(cfg, "LONG", 150.0, be, 130, segment="NFO", symbol="NIFTY26DEC24500CE")
+    assert net > 0, (be, net)
+    assert be > 150.0 + 0.05
+    assert breakeven_stop_price(_cfg(), "LONG", 100.0, 65, 0.05) == 100.05
+    assert breakeven_stop_price(_cfg(), "SHORT", 100.0, 65, 0.05) == 99.95
+
+
+def test_m3_engine_lock_uses_cost_aware_price():
+    async def _run():
+        broker = FakeLiveBroker(fill_price=100.0)
+        eng = ExecutionEngine(_cfg(cost_model="ITEMIZED", brokerage_per_order_inr=20.0, breakeven_trigger_pct=0.05), broker)
+        assert await eng.on_signal("LONG", 0.9, T0)
+        await eng.on_tick(106.0, T0 + timedelta(minutes=1))
+        assert eng.position.breakeven_locked
+        assert eng.position.sl_price > 100.6  # ~0.7/unit costs on 65 x 100 with Rs20 brokerage per side
+        rec_sl = eng.position.sl_price
+        from bot.costs import trade_costs_inr
+        assert (rec_sl - 100.0) * 65 > trade_costs_inr(eng.cfg, "LONG", 100.0, rec_sl, 65, "NFO", "NIFTY_TEST")
+
+    asyncio.run(_run())

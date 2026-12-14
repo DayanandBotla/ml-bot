@@ -13,6 +13,7 @@ Rates as of Dec 2026 (verify against a Sahi contract note; every rate is overrid
 """
 from __future__ import annotations
 
+import math
 import os
 from dataclasses import dataclass
 
@@ -124,3 +125,26 @@ def trade_costs_inr(
         sell_v, buy_v = entry_price * qty, exit_price * qty
     rates = rates_for(segment or cfg.exchange_segment, symbol or cfg.symbol)
     return round_trip_costs(buy_v, sell_v, rates, cfg.brokerage_per_order_inr).total
+
+
+def breakeven_stop_price(
+    cfg,
+    side: str,
+    entry_price: float,
+    qty: int,
+    tick_size: float,
+    segment: str = "",
+    symbol: str = "",
+) -> float:
+    """
+    M3: a stop that really is break-even after costs: entry +/- (per-unit round-trip cost + 1 tick),
+    rounded away from entry to the tick grid. With cost_model NONE it is entry +/- 1 tick.
+    """
+    tick = tick_size if tick_size and tick_size > 0 else 0.05
+    q = max(1, int(qty))
+    per_unit = trade_costs_inr(cfg, side, entry_price, entry_price, q, segment=segment, symbol=symbol) / q
+    offset = per_unit + tick
+    raw = entry_price + offset if side == "LONG" else entry_price - offset
+    steps = raw / tick
+    snapped = (math.ceil(steps - 1e-9) if side == "LONG" else math.floor(steps + 1e-9)) * tick
+    return round(snapped, 2)

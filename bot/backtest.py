@@ -14,7 +14,7 @@ import pandas as pd
 from sklearn.model_selection import TimeSeriesSplit
 
 from bot.config import BotConfig
-from bot.costs import OPTION_RATES, round_trip_costs, trade_costs_inr
+from bot.costs import OPTION_RATES, breakeven_stop_price, round_trip_costs, trade_costs_inr
 from bot.features import FEATURE_COLS, build_features, select_feature_cols
 from bot.sahi_broker import from_paise, to_paise
 from bot.signal_filter import compute_position_qty, evaluate_signal_filters
@@ -282,6 +282,9 @@ def simulate_on_scored_bars(
     trades: list[dict] = []
     skipped: dict[str, int] = {}
 
+    cost_seg = "NFO" if cfg.signal_underlying_mode else cfg.exchange_segment
+    cost_sym = "NIFTYFUT" if cfg.signal_underlying_mode else cfg.symbol
+
     def _close_pos(exit_price: float, exit_ts: datetime, bar_idx: int, reason: str, apply_exit_slip: bool) -> None:
         nonlocal pos, guard
         assert pos is not None
@@ -297,8 +300,6 @@ def simulate_on_scored_bars(
         gross_pnl = round(gross_pnl, 2)
         # Spot index cannot be traded: in spot->option mode the spot leg is costed as index futures (closest
         # tradable proxy); the option overlay applies option costs separately.
-        cost_seg = "NFO" if cfg.signal_underlying_mode else cfg.exchange_segment
-        cost_sym = "NIFTYFUT" if cfg.signal_underlying_mode else cfg.symbol
         fees_inr = trade_costs_inr(cfg, pos.side, pos.entry_price, fill_exit, pos.qty, segment=cost_seg, symbol=cost_sym)
         pnl = round(gross_pnl - fees_inr, 2)
 
@@ -371,7 +372,7 @@ def simulate_on_scored_bars(
                         if spot_exits:
                             pass  # label has no breakeven/trail: SPOT exit mode does not use them live either
                         elif not pos.breakeven_locked and gain_pct >= cfg.breakeven_trigger_pct:
-                            new_sl = _snap(pos.entry_price * (1.0 + cfg.slippage_and_cost_pct), cfg.tick_size_inr)
+                            new_sl = breakeven_stop_price(cfg, "LONG", pos.entry_price, pos.qty, cfg.tick_size_inr, cost_seg, cost_sym)
                             if new_sl > pos.sl_price:
                                 pos.sl_price = new_sl
                                 pos.breakeven_locked = True
@@ -393,7 +394,7 @@ def simulate_on_scored_bars(
                         if spot_exits:
                             pass
                         elif not pos.breakeven_locked and gain_pct >= cfg.breakeven_trigger_pct:
-                            new_sl = _snap(pos.entry_price * (1.0 - cfg.slippage_and_cost_pct), cfg.tick_size_inr)
+                            new_sl = breakeven_stop_price(cfg, "SHORT", pos.entry_price, pos.qty, cfg.tick_size_inr, cost_seg, cost_sym)
                             if new_sl < pos.sl_price:
                                 pos.sl_price = new_sl
                                 pos.breakeven_locked = True
