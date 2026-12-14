@@ -222,3 +222,23 @@ def test_partially_filled_sl_exits_only_remaining_qty():
         assert eng.stats.trade_log[-1]["exit"] == round((65 * 85.0 + 65 * 100.0) / 130, 2)
 
     asyncio.run(_run())
+
+
+# ---------------------------------------------------------------- H13: flatten retries
+def test_kill_switch_keeps_retrying_flatten_until_closed():
+    async def _run():
+        broker = FakeLiveBroker(fill_price=100.0)
+        eng = ExecutionEngine(_cfg(), broker)
+        assert await eng.on_signal("LONG", 0.9, T0)
+        broker.exit_exception = RuntimeError("exchange busy")
+        await eng.trigger_kill_switch(T0 + timedelta(minutes=1))
+        assert eng.state == BotState.KILL_SWITCH and eng.position is not None
+
+        broker.exit_exception = None
+        eng._flatten_next_mono = 0.0
+        assert await eng.retry_flatten(T0 + timedelta(minutes=2)) is True
+        assert eng.position is None
+        assert eng.state == BotState.KILL_SWITCH  # entries stay locked
+        assert eng.stats.trade_log[-1]["reason"] == "KILL_SWITCH_FLATTEN"
+
+    asyncio.run(_run())

@@ -92,6 +92,8 @@ class ExecutionEngine:
         self.stats = DailyStats()
         self.last_ltp: float = 0.0
         self._lock = asyncio.Lock()
+        self._flatten_next_mono: float = 0.0
+        self._flatten_backoff_sec: float = 5.0
 
     def _emit(self, level: str, message: str) -> None:
         if level == "ERROR":
@@ -180,6 +182,33 @@ class ExecutionEngine:
             self.state = BotState.KILL_SWITCH
             self._emit("ERROR", "EMERGENCY KILL SWITCH ACTIVATED -> All positions closed & entries locked.")
             return self.state.value
+
+    async def retry_flatten(self, now: Optional[datetime] = None) -> bool:
+        """
+        H13: a KILL_SWITCH with a position still tracked (exit failed or SL cancel unconfirmed) keeps trying
+        to flatten with exponential backoff instead of going blind. Returns True once flat.
+        """
+        if self.state != BotState.KILL_SWITCH or self.position is None:
+            return self.position is None
+        mono = time.monotonic()
+        if mono < self._flatten_next_mono:
+            return False
+        ts = now or now_ist()
+        async with self._lock:
+            pos = self.position
+            if pos is None:
+                return True
+            self._emit("WARN", f"KILL SWITCH flatten retry for {pos.symbol} x{pos.qty} (backoff {self._flatten_backoff_sec:.0f}s).")
+            await self._close_position(self.last_ltp or pos.entry_price, ts, reason="KILL_SWITCH_FLATTEN")
+            self.state = BotState.KILL_SWITCH
+            if self.position is None:
+                self._flatten_backoff_sec = 5.0
+                self._flatten_next_mono = 0.0
+                self._emit("WARN", "KILL SWITCH flatten succeeded; position closed. Entries stay locked.")
+                return True
+            self._flatten_next_mono = mono + self._flatten_backoff_sec
+            self._flatten_backoff_sec = min(self._flatten_backoff_sec * 2.0, 60.0)
+            return False
 
     async def reset_kill_switch(self) -> str:
         async with self._lock:
@@ -451,11 +480,11 @@ class ExecutionEngine:
                 sym = pos.symbol if pos is not None else self.cfg.symbol
                 self.broker.update_ltp(sym, self.last_ltp)
 
+            if pos is not None:
+                pos.highest_seen = max(pos.highest_seen, ltp)
+                pos.lowest_seen = min(pos.lowest_seen, ltp)
             if self.state != BotState.IN_POSITION or pos is None:
                 return
-
-            pos.highest_seen = max(pos.highest_seen, ltp)
-            pos.lowest_seen = min(pos.lowest_seen, ltp)
 
             if self.cfg.enforce_session_hours and now.time() >= self.cfg.force_square_off:
                 await self._close_position(ltp, now, reason="EOD_SQUARE_OFF")

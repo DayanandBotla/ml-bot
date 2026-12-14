@@ -20,6 +20,7 @@ from bot.candle_aggregator import LiveCandleAggregator
 from bot.config import PROJECT_ROOT, BotConfig, now_ist
 from bot.execution_engine import BotState, ExecutionEngine
 from bot.features import FEATURE_COLS, build_features
+from bot.notifier import Notifier
 from bot.signal_filter import compute_position_qty, evaluate_signal_filters
 from bot.sahi_broker import (
     PaperBrokerAdapter,
@@ -80,11 +81,14 @@ class BotRuntime:
         self._last_broadcast_mono: float = 0.0
         self._watchdog_task: Optional[asyncio.Task] = None
         self._active_option_id: int = 0
+        self.notifier = Notifier(prefix=f"ML-BOT {self.cfg.mode}")
 
     def push_event(self, level: str, message: str) -> None:
         self.events.appendleft(
             {"time": now_ist().strftime("%H:%M:%S"), "level": level, "msg": message}
         )
+        if level == "ERROR":
+            self.notifier.send(message)
 
     def load_models(self) -> None:
         if Path(self.cfg.long_model_path).exists():
@@ -214,6 +218,11 @@ class BotRuntime:
                 flushed_df = self.aggregator.flush_if_due(ist_now)
                 if flushed_df is not None and len(flushed_df) >= self.cfg.min_history_bars:
                     await self._score_closed_candle(flushed_df, ist_now)
+                    await self.broadcast_state(force=True)
+
+                # H13: a KILL_SWITCH that still holds a position keeps trying to flatten
+                if self.engine.state == BotState.KILL_SWITCH and self.engine.position is not None:
+                    await self.engine.retry_flatten(ist_now)
                     await self.broadcast_state(force=True)
 
                 # Enforce EOD square-off even if the tick feed stalls
