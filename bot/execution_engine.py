@@ -446,6 +446,9 @@ class ExecutionEngine:
             if filled_qty <= 0:
                 self._emit("ERROR", f"Entry order {entry_oid} returned 0 filled qty. Nothing to protect.")
                 return False
+            if self.broker.is_live:
+                # M2: protect what the broker actually holds, not what the order poll reported
+                filled_qty = await self._reconcile_entry_qty(target_symbol, filled_qty)
             if fill_price <= 0:
                 # Quantity IS filled: protect it with an estimated price rather than walking away unprotected.
                 est = float(ref_price or 0.0) or self.last_ltp
@@ -570,6 +573,22 @@ class ExecutionEngine:
         except Exception as exit_err:
             self._emit("ERROR", f"EMERGENCY EXIT FAILED ({exit_err}). CHECK BROKER APP IMMEDIATELY!")
             return False
+
+    async def _reconcile_entry_qty(self, symbol: str, reported_qty: int) -> int:
+        try:
+            positions = await self.broker.get_open_positions()
+        except Exception as exc:
+            self._emit("WARN", f"Position check after entry failed ({exc}); protecting reported x{reported_qty}.")
+            return reported_qty
+        for row in positions:
+            if str(row.get("symbol") or "").upper() != symbol.upper():
+                continue
+            net = abs(int(row.get("net_qty") or 0))
+            if net > reported_qty:
+                self._emit("WARN", f"Broker holds {symbol} x{net} but entry reported x{reported_qty}: protecting x{net}.")
+                return net
+            break
+        return reported_qty
 
     async def _adopt_unknown_entry(self, symbol: str, exc: OrderStateUnknown, requested_qty: int) -> Optional[MarketFillResult]:
         """After an ambiguous entry, adopt the position if the broker shows it, so it gets a stop."""

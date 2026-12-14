@@ -77,6 +77,7 @@ class MarketFillResult:
     order_id: str
     fill_price_inr: float
     filled_qty: int
+    order_ids: tuple = ()  # M2: every exchange order the broker created for this request (freeze-qty slicing)
 
 
 # ---------------------------------------------------------------------------
@@ -322,6 +323,15 @@ class SahiBrokerAdapter(BrokerAdapter):
         self._instruments_cache_day: Optional[object] = None
 
     @staticmethod
+    def _extract_order_ids(resp: dict) -> list[str]:
+        order_ids = resp.get("order_ids")
+        if isinstance(order_ids, list) and order_ids:
+            return [str(x) for x in order_ids]
+        if resp.get("order_id"):
+            return [str(resp["order_id"])]
+        raise RuntimeError(f"Sahi place_order response missing order_ids: {resp}")
+
+    @staticmethod
     def _extract_order_id(resp: dict) -> str:
         order_ids = resp.get("order_ids")
         if isinstance(order_ids, list) and order_ids:
@@ -535,6 +545,7 @@ class SahiBrokerAdapter(BrokerAdapter):
         pre_ids = self._order_book_ids()
 
         order_id: Optional[str] = None
+        extra_ids: list[str] = []
         try:
             resp = self._call(
                 "place_order",
@@ -548,7 +559,8 @@ class SahiBrokerAdapter(BrokerAdapter):
                 price=0,
                 market_protection=-1,
             )
-            order_id = self._extract_order_id(resp)
+            ids = self._extract_order_ids(resp)
+            order_id, extra_ids = ids[0], ids[1:]
         except Exception as place_exc:
             if self._is_rejected_before_placement(place_exc):
                 raise
@@ -620,12 +632,37 @@ class SahiBrokerAdapter(BrokerAdapter):
                     raise OrderStateUnknown(f"Order {order_id} timed out, cancel unconfirmed, 0 filled so far.", order_id=order_id)
                 raise OrderNotPlaced(f"Sahi order {order_id} timed out ({last_status}) and was cancelled with 0 filled.")
 
+        # M2: a sliced order has several exchange ids; every one of them can fill and must be counted
+        for extra in extra_ids:
+            try:
+                x_qty, x_px = 0, 0.0
+                for _ in range(10):
+                    det = self._call("get_order_detail", extra)
+                    st = str(det.get("status", "")).upper()
+                    if st in self._FILLED + self._DEAD:
+                        x_qty, x_px = self._resolve_fill_details(extra, det)
+                        break
+                    time.sleep(0.3)
+                else:
+                    raise RuntimeError(f"slice {extra} still {st} after polling")
+            except Exception as exc:
+                raise OrderStateUnknown(
+                    f"Order {order_id} filled x{filled_qty} but slice {extra} could not be confirmed ({exc}).",
+                    order_id=order_id,
+                ) from exc
+            if x_qty > 0:
+                if fill_price_inr > 0 and x_px > 0:
+                    fill_price_inr = round((filled_qty * fill_price_inr + x_qty * x_px) / (filled_qty + x_qty), 2)
+                filled_qty += x_qty
+
         log.info(
-            "[SAHI] MARKET %s %s:%s req=%d filled=%d -> oid=%s fill=%.2f",
-            side, exchange_segment, symbol, qty, filled_qty, order_id, fill_price_inr,
+            "[SAHI] MARKET %s %s:%s req=%d filled=%d -> oids=%s fill=%.2f",
+            side, exchange_segment, symbol, qty, filled_qty, [order_id, *extra_ids], fill_price_inr,
         )
         # fill_price_inr may be 0.0 if the broker returned no price: the engine must still protect the quantity.
-        return MarketFillResult(order_id=order_id, fill_price_inr=fill_price_inr, filled_qty=filled_qty)
+        return MarketFillResult(
+            order_id=order_id, fill_price_inr=fill_price_inr, filled_qty=filled_qty, order_ids=tuple([order_id, *extra_ids])
+        )
 
     @staticmethod
     def _is_rejected_before_placement(exc: Exception) -> bool:

@@ -605,3 +605,41 @@ def test_m11_conflicting_signals_do_not_trade(tmp_path):
     assert called == []
     rows = list((tmp_path).glob("signals_*.csv"))
     assert rows and "conflicting" in rows[0].read_text()
+
+
+# ---------------------------------------------------------------------------
+# M2: sliced orders and broker-truth quantity
+# ---------------------------------------------------------------------------
+def test_m2_sliced_order_counts_every_slice(monkeypatch):
+    adapter = SahiBrokerAdapter(_cfg())
+
+    class FakeAPI:
+        def place_order(self, **kwargs):
+            return {"order_ids": ["A", "B"]}
+
+        def get_order_detail(self, oid):
+            return {"order_id": oid, "status": "Completed"}
+
+        def get_trade_list_for_order(self, oid):
+            return {"trades": [{"qty": 65, "price": 10000 if oid == "A" else 10200}]}
+
+        def get_order_list(self):
+            return {"orders": []}
+
+    monkeypatch.setattr("time.sleep", lambda _: None)
+    adapter.api = FakeAPI()
+    res = adapter._place_and_verify_market_sync("NFO", "NIFTY26DEC24500CE", "LONG", 130, "I")
+    assert res.filled_qty == 130 and res.fill_price_inr == 101.0
+    assert res.order_ids == ("A", "B")
+
+
+def test_m2_sl_covers_broker_net_qty():
+    async def _run():
+        broker = FakeLiveBroker(fill_price=100.0)
+        broker.open_positions = [{"symbol": "NIFTY_TEST", "net_qty": 130}]
+        eng = ExecutionEngine(_cfg(), broker)
+        assert await eng.on_signal("LONG", 0.9, T0)
+        assert eng.position.qty == 130
+        assert broker.sl_orders[0]["qty"] == 130
+
+    asyncio.run(_run())
