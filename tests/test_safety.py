@@ -527,3 +527,47 @@ def test_h10_runtime_scores_on_rest_bar_and_waits_for_it(monkeypatch):
     rt.engine = SimpleNamespace(broker=SimpleNamespace(get_historical_candles=missing))
     df2, confirmed2 = asyncio.run(rt._refresh_closed_bars(closed))
     assert not confirmed2
+
+
+# ---------------------------------------------------------------------------
+# H11: journals
+# ---------------------------------------------------------------------------
+def test_h11_trade_journal_has_slippage_mfe_mae(tmp_path):
+    async def _run():
+        broker = FakeLiveBroker(fill_price=100.0)
+        eng = ExecutionEngine(_cfg(logs_dir=str(tmp_path)), broker)
+        assert await eng.on_signal("LONG", 0.9, T0, ref_price=99.0)
+        await eng.on_tick(110.0, T0 + timedelta(minutes=1))
+        await eng.on_tick(95.0, T0 + timedelta(minutes=2))
+        await eng.on_tick(126.0, T0 + timedelta(minutes=3))
+        assert eng.position is None
+        rec = eng.stats.trade_log[-1]
+        assert rec["date"] == "2026-11-03"
+        assert rec["signal_ref_price"] == 99.0 and rec["entry_slippage_inr"] == 1.0
+        assert rec["mfe_per_unit"] == 26.0 and rec["mae_per_unit"] == 5.0
+        assert list(tmp_path.glob("trades_*.csv"))
+
+    asyncio.run(_run())
+
+
+def test_h11_skip_reason_exposed_for_signal_journal():
+    async def _run():
+        eng = ExecutionEngine(_cfg(min_signal_prob=0.95), FakeLiveBroker(fill_price=100.0))
+        assert await eng.on_signal("LONG", 0.6, T0) is False
+        assert "threshold" in eng.last_skip_reason
+
+    asyncio.run(_run())
+
+
+def test_h11_signal_journal_writes_fixed_columns(tmp_path):
+    import csv as _csv
+    from bot.signal_journal import FIELDS, SignalJournal, new_record
+
+    j = SignalJournal(str(tmp_path), "PAPER")
+    r = new_record("PAPER", datetime(2026, 12, 14, 9, 20), datetime(2026, 12, 14, 9, 25, 3))
+    r.update(decision="FILTERED", reason="x", long_prob=0.51)
+    j.write(r)
+    j.write(new_record("PAPER", datetime(2026, 12, 14, 9, 25), datetime(2026, 12, 14, 9, 30, 2)))
+    rows = list(_csv.DictReader((tmp_path / "signals_paper_2026-12-14.csv").open()))
+    assert len(rows) == 2 and list(rows[0].keys()) == FIELDS
+    assert rows[0]["decision"] == "FILTERED" and rows[1]["decision"] == "NO_SIGNAL"

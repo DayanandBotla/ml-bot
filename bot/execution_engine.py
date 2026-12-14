@@ -70,6 +70,7 @@ class Position:
     spot_sl: float = 0.0
     spot_target: float = 0.0
     time_stop_at: Optional[datetime] = None
+    signal_ref_price: float = 0.0  # H11: traded-instrument price when the signal fired (slippage reference)
 
 
 @dataclass
@@ -118,6 +119,8 @@ class ExecutionEngine:
         self.last_ltp: float = 0.0
         self._lock = asyncio.Lock()
         self.entry_block_reason: Optional[str] = None  # C5: set when the loaded model must not trade
+        self.last_skip_reason: str = ""  # H11: why the most recent on_signal did not open, for the signal journal
+        self.last_spot: float = 0.0  # H11: latest signal-instrument price, journalled at exit
         self._flatten_next_mono: float = 0.0
         self._flatten_backoff_sec: float = 5.0
 
@@ -398,8 +401,10 @@ class ExecutionEngine:
     ) -> bool:
         async with self._lock:
             self._rollover_if_new_day(now)
+            self.last_skip_reason = "execution failure (see events)"
             allowed, reason = self._can_open_trade(now, side, prob)
             if not allowed:
+                self.last_skip_reason = reason
                 self._emit("INFO", f"Signal SKIPPED ({side} {prob:.1%}): {reason}")
                 return False
 
@@ -499,7 +504,9 @@ class ExecutionEngine:
                 breakeven_trigger_pct=be_trigger,
                 trail_step_pct=trail_step,
                 signal_direction=signal_direction or side,
+                signal_ref_price=float(ref_price or 0.0),
             )
+            self.last_skip_reason = ""
             direction = signal_direction or side
             if exit_mode == "SPOT" and spot_ref and spot_ref > 0:
                 pos = self.position
@@ -694,6 +701,7 @@ class ExecutionEngine:
     @_persisting
     async def on_underlying_tick(self, spot: float, now: datetime) -> None:
         """H1: spot-level exits matching the triple-barrier label (target / stop / time stop on the signal instrument)."""
+        self.last_spot = float(spot)
         async with self._lock:
             pos = self.position
             if pos is None or self.state != BotState.IN_POSITION or pos.exit_mode != "SPOT":
@@ -842,15 +850,34 @@ class ExecutionEngine:
             self.stats.last_loss_time = now
             self.stats.last_loss_side = pos.signal_direction or pos.side
 
+        # H11: MFE/MAE per unit from the extremes seen while in the trade; slippage vs the signal-time price
+        if pos.side == "LONG":
+            mfe = max(0.0, pos.highest_seen - pos.entry_price)
+            mae = max(0.0, pos.entry_price - pos.lowest_seen)
+            entry_slip = (pos.entry_price - pos.signal_ref_price) if pos.signal_ref_price > 0 else None
+        else:
+            mfe = max(0.0, pos.entry_price - pos.lowest_seen)
+            mae = max(0.0, pos.highest_seen - pos.entry_price)
+            entry_slip = (pos.signal_ref_price - pos.entry_price) if pos.signal_ref_price > 0 else None
         record = {
+            "date": pos.entry_time.strftime("%Y-%m-%d"),
             "entry_time": pos.entry_time.strftime("%H:%M:%S"),
             "exit_time": now.strftime("%H:%M:%S"),
             "symbol": pos.symbol,
             "side": pos.side,
+            "signal_direction": pos.signal_direction or pos.side,
+            "exit_mode": pos.exit_mode,
             "qty": pos.qty,
             "ml_prob_pct": round(pos.signal_prob * 100.0, 1),
+            "signal_ref_price": round(pos.signal_ref_price, 2),
             "entry": round(pos.entry_price, 2),
+            "entry_slippage_inr": "" if entry_slip is None else round(entry_slip, 2),
             "exit": round(exit_price, 2),
+            "initial_sl": round(pos.entry_price * (1 - pos.sl_pct) if pos.side == "LONG" else pos.entry_price * (1 + pos.sl_pct), 2),
+            "spot_entry": round(pos.spot_entry, 2),
+            "spot_exit": round(self.last_spot, 2) if self.last_spot > 0 else "",
+            "mfe_per_unit": round(mfe, 2),
+            "mae_per_unit": round(mae, 2),
             "gross_pnl": gross_pnl,
             "fees_inr": fees_inr,
             "pnl": pnl,

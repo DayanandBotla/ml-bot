@@ -24,6 +24,7 @@ from bot.features import FEATURE_COLS, build_features, has_real_volume
 from bot.model_guard import validate_bundle
 from bot.notifier import Notifier
 from bot.signal_filter import compute_position_qty, evaluate_signal_filters
+from bot.signal_journal import SignalJournal, features_json, new_record
 from bot.sahi_broker import (
     PaperBrokerAdapter,
     SahiBrokerAdapter,
@@ -91,6 +92,7 @@ class BotRuntime:
         self._next_relogin_mono: float = 0.0
         self._last_spot: float = 0.0
         self.notifier = Notifier(prefix=f"ML-BOT {self.cfg.mode}")
+        self.signal_journal = SignalJournal(self.cfg.logs_dir, self.cfg.mode)
 
     def push_event(self, level: str, message: str) -> None:
         self.events.appendleft(
@@ -188,6 +190,7 @@ class BotRuntime:
 
         state_path = str(Path(self.cfg.logs_dir) / f"engine_state_{self.cfg.mode.lower()}.json")
         self.engine = ExecutionEngine(self.cfg, broker, event_sink=self.push_event, state_path=state_path)
+        self.signal_journal = SignalJournal(self.cfg.logs_dir, self.cfg.mode)
         self.engine.restore()
         self.engine.entry_block_reason = self.model_block_reason
         if self.model_block_reason and self.engine.state == BotState.FLAT:
@@ -417,19 +420,42 @@ class BotRuntime:
             await asyncio.sleep(1.0)
 
     async def _score_closed_candle(self, closed_df: pd.DataFrame, ts: datetime) -> None:
+        """Score one closed bar and journal the outcome (H11), whatever path it takes."""
+        bar_ts = closed_df.index[-1]
+        bar_dt = bar_ts.to_pydatetime() if hasattr(bar_ts, "to_pydatetime") else bar_ts
+        jr = new_record(self.cfg.mode, bar_dt, now_ist())
+        try:
+            await self._score_bar(closed_df, ts, jr)
+        except Exception as exc:
+            jr["decision"], jr["reason"] = "ERROR", repr(exc)
+            raise
+        finally:
+            self.signal_journal.write(jr)
+
+    @staticmethod
+    def _jr_set(jr: dict, decision: str, reason: str = "") -> None:
+        jr["decision"] = decision
+        jr["reason"] = reason
+
+    async def _score_bar(self, closed_df: pd.DataFrame, ts: datetime, jr: dict) -> None:
         was_partial = self.aggregator.last_closed_is_partial()
         closed_df, confirmed = await self._refresh_closed_bars(closed_df)
+        jr["bar_source"] = "REST" if confirmed else "TICKS"
+        jr["spot_close"] = round(float(closed_df["close"].iloc[-1]), 2)
         if was_partial and not confirmed:
             # M10: first bar after a restart missed its opening ticks; its OHLC is wrong
+            self._jr_set(jr, "SKIPPED", "partial first bar after start")
             self.push_event("INFO", f"Bar {closed_df.index[-1]} skipped: partial first bar after start, no REST copy.")
             return
         feat_df = build_features(closed_df)
         latest = feat_df[self.feature_cols].iloc[[-1]]
+        full_row = feat_df[FEATURE_COLS].iloc[-1]
+        jr["features"] = features_json(full_row)
         if latest.isna().any().any():
             nan_cols = [c for c in self.feature_cols if pd.isna(latest[c].iloc[0])]
+            self._jr_set(jr, "SKIPPED", f"NaN features {nan_cols}")
             self.push_event("WARN", f"Bar {closed_df.index[-1]} skipped: NaN features {nan_cols}")
             return
-        full_row = feat_df[FEATURE_COLS].iloc[-1]
 
         self.last_bar_time = closed_df.index[-1].strftime("%H:%M")
 
@@ -437,6 +463,10 @@ class BotRuntime:
             self.last_long_prob = float(self.long_model.predict_proba(latest)[0, 1])
         if self.short_model is not None:
             self.last_short_prob = float(self.short_model.predict_proba(latest)[0, 1])
+
+        jr["long_prob"] = round(self.last_long_prob, 4) if self.long_model is not None else ""
+        jr["short_prob"] = round(self.last_short_prob, 4) if self.short_model is not None else ""
+        jr["entry_threshold"] = round(self.cfg.entry_threshold(), 4)
 
         self.score_history.append(
             {
@@ -461,6 +491,7 @@ class BotRuntime:
 
         if sig_side is None:
             return
+        jr["side"] = sig_side
 
         bars_since_loss: Optional[int] = None
         if self.engine.stats.last_loss_time is not None:
@@ -470,6 +501,7 @@ class BotRuntime:
         tick_age = (time.monotonic() - self._last_signal_tick_mono) if self._last_signal_tick_mono > 0 else None
         # M6: never enter on a stale signal feed, whether or not the spread filter is enabled
         if self.cfg.mode in ("LIVE", "PAPER") and tick_age is not None and tick_age > self.cfg.max_tick_staleness_sec:
+            self._jr_set(jr, "SKIPPED", f"signal feed stale {tick_age:.0f}s")
             self.push_event("WARN", f"Signal SKIPPED ({sig_side}): signal feed stale for {tick_age:.0f}s")
             return
 
@@ -485,15 +517,18 @@ class BotRuntime:
             volume_valid=has_real_volume(closed_df.tail(20)),
         )
         if not decision.allowed:
+            self._jr_set(jr, "FILTERED", decision.reason)
             self.push_event("INFO", f"Signal FILTERED ({sig_side}): {decision.reason} [{decision.details}]")
             return
 
         if not self.cfg.signal_underlying_mode:
             qty_override = compute_position_qty(float(closed_df["close"].iloc[-1]), self.cfg)
+            jr["qty"] = qty_override
             self.push_event("INFO", f"Signal PASSED ({sig_side}): {decision.details} qty={qty_override}")
-            await self.engine.on_signal(
+            opened = await self.engine.on_signal(
                 sig_side, sig_prob, ts, qty_override=qty_override, ref_price=float(closed_df["close"].iloc[-1])
             )
+            self._jr_set(jr, "OPENED" if opened else "NOT_OPENED", "" if opened else (self.engine.last_skip_reason or "not opened"))
             return
 
         spot_exits = self.cfg.exit_mode == "SPOT"
@@ -506,11 +541,18 @@ class BotRuntime:
                 min_dte_days=self.cfg.option_min_dte_days,
             )
         except Exception as exc:
+            self._jr_set(jr, "SKIPPED", f"option chain resolve failed: {exc}")
             self.push_event("ERROR", f"Option chain resolve failed for {opt_type}: {exc}")
             return
 
         opt_spread = opt.get("spread_pct")
+        jr["option_symbol"] = opt.get("symbol", "")
+        jr["option_strike"] = opt.get("strike_inr", "")
+        jr["option_expiry"] = opt.get("expiry", "")
+        jr["option_ltp"] = opt.get("ltp_inr", "")
+        jr["option_spread_pct"] = "" if opt_spread is None else round(float(opt_spread), 5)
         if self.cfg.enable_spread_filter and opt_spread is not None and opt_spread > self.cfg.max_spread_pct:
+            self._jr_set(jr, "FILTERED", f"option spread {opt_spread:.2%}")
             self.push_event(
                 "INFO",
                 f"Signal FILTERED ({sig_side}->{opt['symbol']}): Wide option spread {opt_spread:.2%} > {self.cfg.max_spread_pct:.2%}",
@@ -529,6 +571,7 @@ class BotRuntime:
         if frz > 0 and qty_override > frz:
             qty_override = max(lot, (frz // lot) * lot)
 
+        jr["qty"] = qty_override
         if isinstance(self.engine.broker, PaperBrokerAdapter) and opt_ltp > 0:
             self.engine.broker.update_ltp(opt["symbol"], opt_ltp)
 
@@ -554,6 +597,7 @@ class BotRuntime:
             exit_mode="SPOT" if spot_exits else "PREMIUM",
             spot_ref=self._last_spot if self._last_spot > 0 else float(closed_df["close"].iloc[-1]),
         )
+        self._jr_set(jr, "OPENED" if opened else "NOT_OPENED", "" if opened else (self.engine.last_skip_reason or "not opened"))
         if opened and int(opt["instrument_id"]) > 0:
             self._active_option_id = int(opt["instrument_id"])
             if isinstance(self.feed_runner, SahiFeedRunner):
