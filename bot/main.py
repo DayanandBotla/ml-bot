@@ -249,6 +249,17 @@ class BotRuntime:
             if pos is not None and pos.instrument_id > 0 and pos.instrument_id != feed_id:
                 self._active_option_id = pos.instrument_id
                 self.feed_runner.subscribe_instrument(pos.instrument_id)
+        elif self.cfg.mode in ("LIVE", "PAPER"):
+            # Never feed simulated prices into a PAPER/LIVE session: that would look like real paper trading.
+            self.feed_runner = None
+            self.feed_status = "NO_BROKER_CONNECTION"
+            self.push_event(
+                "ERROR",
+                f"{self.cfg.mode}: Sahi login failed or credentials missing -> no market data, bot stays PAUSED. "
+                "Fix SAHI_KEY_ID / SAHI_SECRET / SAHI_TOTP_SECRET in .env and restart.",
+            )
+            if self.engine.state == BotState.FLAT:
+                self.engine.state = BotState.PAUSED
         else:
             self.feed_runner = SimulatorFeedRunner(
                 on_tick=self.on_tick,
@@ -849,7 +860,9 @@ async def select_instrument(req: SelectInstrumentRequest):
     if req.tick_size_inr:
         runtime.cfg.tick_size_inr = req.tick_size_inr
 
-    runtime.aggregator = LiveCandleAggregator(timeframe_minutes=runtime.cfg.timeframe_minutes)
+    runtime.aggregator = LiveCandleAggregator(
+        timeframe_minutes=runtime.cfg.timeframe_minutes, flush_grace_sec=runtime.cfg.bar_flush_grace_sec
+    )
     await runtime.preload_warmup(runtime.engine.broker)
     if isinstance(runtime.feed_runner, SahiFeedRunner) and runtime.cfg.instrument_id > 0:
         runtime.feed_runner.start(runtime.cfg.instrument_id)
