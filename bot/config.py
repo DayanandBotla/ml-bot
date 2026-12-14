@@ -77,6 +77,14 @@ class BotConfig:
     statutory_cost_pct: float = field(default_factory=lambda: float(os.getenv("STATUTORY_COST_PCT", "0.0003")))
     sl_modify_min_interval_sec: float = 2.0  # Rate-limit protection on Sahi modify_order
 
+    # Broker-side stop order type. NSE/BSE block SL-MKT on index options (since Sep 2021),
+    # so the stop is an SL-LMT with a limit buffer beyond the trigger, plus a client-side
+    # fallback that market-exits if the trigger is crossed and the SL-LMT has not filled.
+    sl_order_type: str = field(default_factory=lambda: os.getenv("SL_ORDER_TYPE", "SL-LMT").upper())
+    sl_limit_buffer_pct: float = field(default_factory=lambda: float(os.getenv("SL_LIMIT_BUFFER_PCT", "0.02")))
+    sl_limit_buffer_ticks: int = field(default_factory=lambda: int(os.getenv("SL_LIMIT_BUFFER_TICKS", "3")))
+    sl_fallback_sec: float = field(default_factory=lambda: float(os.getenv("SL_FALLBACK_SEC", "3.0")))
+
     # Daily Discipline Guardrails
     max_trades_per_day: int = field(default_factory=lambda: int(os.getenv("MAX_TRADES_PER_DAY", "4")))
     max_daily_loss_inr: float = field(default_factory=lambda: float(os.getenv("MAX_DAILY_LOSS_INR", "3000.0")))

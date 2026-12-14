@@ -258,7 +258,7 @@ def test_execution_race_breakeven_failure_and_kill_switch_safety():
         async def place_sl_order(self, exchange_segment, symbol, side, qty, trigger_price_inr, product, tick_size_inr=0.05):
             return "SL-1"
 
-        async def modify_sl_order(self, sl_order_id, new_trigger_price_inr, tick_size_inr=0.05):
+        async def modify_sl_order(self, sl_order_id, new_trigger_price_inr, tick_size_inr=0.05, exit_side="SHORT"):
             if self.fail_modify:
                 raise RuntimeError("Rate limit")
             return True

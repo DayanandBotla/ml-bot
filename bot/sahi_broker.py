@@ -38,6 +38,28 @@ def from_paise(paise_val: int | float | None) -> float:
     return round(float(paise_val) / 100.0, 2)
 
 
+OPTION_SEGMENTS = ("NFO", "BFO")
+
+
+def sl_limit_price_inr(
+    trigger_price_inr: float,
+    exit_side: str,
+    tick_size_inr: float,
+    buffer_pct: float,
+    buffer_ticks: int,
+) -> float:
+    """
+    Limit price for an SL-LMT stop: a buffer beyond the trigger so the order still fills in a fast move.
+    SELL stop (exit_side SHORT) -> limit below trigger; BUY stop (exit_side LONG) -> limit above trigger.
+    """
+    buffer = max(buffer_ticks * tick_size_inr, trigger_price_inr * buffer_pct)
+    if exit_side == "SHORT":
+        raw = max(tick_size_inr, trigger_price_inr - buffer)
+    else:
+        raw = trigger_price_inr + buffer
+    return from_paise(to_paise(raw, tick_size_inr))
+
+
 @dataclass
 class MarketFillResult:
     order_id: str
@@ -77,7 +99,7 @@ class BrokerAdapter(ABC):
         product: str,
         tick_size_inr: float = 0.05,
     ) -> str:
-        """Place broker-side SL-MKT order. Returns sl_order_id."""
+        """Place broker-side stop order (SL-LMT by default). Returns sl_order_id."""
 
     @abstractmethod
     async def modify_sl_order(
@@ -85,8 +107,9 @@ class BrokerAdapter(ABC):
         sl_order_id: str,
         new_trigger_price_inr: float,
         tick_size_inr: float = 0.05,
+        exit_side: str = "SHORT",
     ) -> bool:
-        """Modify active broker-side SL-MKT trigger price."""
+        """Modify active broker-side stop trigger (and limit price for SL-LMT)."""
 
     @abstractmethod
     async def cancel_order(self, order_id: str) -> bool:
@@ -196,11 +219,14 @@ class PaperBrokerAdapter(BrokerAdapter):
         product: str,
         tick_size_inr: float = 0.05,
     ) -> str:
+        if self.cfg.sl_order_type == "SL-MKT" and exchange_segment.upper() in OPTION_SEGMENTS:
+            # Mirror the exchange rule so PAPER fails the same way LIVE would.
+            raise RuntimeError("SL-MKT orders are blocked by the exchange for options; use SL_ORDER_TYPE=SL-LMT")
         self._oid += 1
         snapped = from_paise(to_paise(trigger_price_inr, tick_size_inr))
         oid = f"PAPER-SL-{self._oid}"
         self.open_sl_orders[oid] = snapped
-        log.info("[PAPER] SL-MKT %s %s:%s x%d trigger=%.2f (oid=%s)", side, exchange_segment, symbol, qty, snapped, oid)
+        log.info("[PAPER] %s %s %s:%s x%d trigger=%.2f (oid=%s)", self.cfg.sl_order_type, side, exchange_segment, symbol, qty, snapped, oid)
         return oid
 
     async def modify_sl_order(
@@ -208,6 +234,7 @@ class PaperBrokerAdapter(BrokerAdapter):
         sl_order_id: str,
         new_trigger_price_inr: float,
         tick_size_inr: float = 0.05,
+        exit_side: str = "SHORT",
     ) -> bool:
         snapped = from_paise(to_paise(new_trigger_price_inr, tick_size_inr))
         self.open_sl_orders[sl_order_id] = snapped
@@ -479,18 +506,24 @@ class SahiBrokerAdapter(BrokerAdapter):
             raise ValueError(f"Order qty must be positive, got {qty}")
         txn = SahiAPI.TXN_TYPE_BUY if side == "LONG" else SahiAPI.TXN_TYPE_SELL
         trigger_paise = to_paise(trigger_price_inr, tick_size_inr)
+        use_market = self.cfg.sl_order_type == "SL-MKT" and exchange_segment.upper() not in OPTION_SEGMENTS
+        if use_market:
+            order_kwargs = dict(order_type=SahiAPI.ORDER_TYPE_SL_MARKET, price=0, market_protection=-1)
+        else:
+            limit_inr = sl_limit_price_inr(
+                trigger_price_inr, side, tick_size_inr, self.cfg.sl_limit_buffer_pct, self.cfg.sl_limit_buffer_ticks
+            )
+            order_kwargs = dict(order_type="SL-LMT", price=to_paise(limit_inr, tick_size_inr))
 
         resp = self.api.place_order(
             exchange_segment=exchange_segment,
             symbol=symbol,
             txn_type=txn,
             qty=int(qty),
-            order_type=SahiAPI.ORDER_TYPE_SL_MARKET,
             product=product,
             validity=SahiAPI.VALIDITY_DAY,
-            price=0,
             trigger_price=trigger_paise,
-            market_protection=-1,
+            **order_kwargs,
         )
         sl_order_id = self._extract_order_id(resp)
 
@@ -499,7 +532,10 @@ class SahiBrokerAdapter(BrokerAdapter):
         if str(detail.get("status", "")).upper() == "REJECTED":
             raise RuntimeError(f"Sahi SL order rejected: {detail.get('rejection_reason')}")
 
-        log.info("[SAHI] SL-MKT %s %s:%s x%d trigger=%d paise (oid=%s)", side, exchange_segment, symbol, qty, trigger_paise, sl_order_id)
+        log.info(
+            "[SAHI] %s %s %s:%s x%d trigger=%d paise (oid=%s)",
+            order_kwargs["order_type"], side, exchange_segment, symbol, qty, trigger_paise, sl_order_id,
+        )
         return sl_order_id
 
     async def place_sl_order(
@@ -516,16 +552,24 @@ class SahiBrokerAdapter(BrokerAdapter):
             self._place_sl_sync, exchange_segment, symbol, side, qty, trigger_price_inr, product, tick_size_inr
         )
 
-    def _modify_sl_sync(self, sl_order_id: str, new_trigger_price_inr: float, tick_size_inr: float) -> bool:
+    def _modify_sl_sync(
+        self, sl_order_id: str, new_trigger_price_inr: float, tick_size_inr: float, exit_side: str = "SHORT"
+    ) -> bool:
         trigger_paise = to_paise(new_trigger_price_inr, tick_size_inr)
-        self.api.modify_order(order_id=sl_order_id, trigger_price=trigger_paise)
+        if self.cfg.sl_order_type == "SL-MKT":
+            self.api.modify_order(sl_order_id, trigger_price=trigger_paise)
+        else:
+            limit_inr = sl_limit_price_inr(
+                new_trigger_price_inr, exit_side, tick_size_inr, self.cfg.sl_limit_buffer_pct, self.cfg.sl_limit_buffer_ticks
+            )
+            self.api.modify_order(sl_order_id, trigger_price=trigger_paise, price=to_paise(limit_inr, tick_size_inr))
         log.info("[SAHI] MODIFY SL %s -> %d paise (%.2f INR)", sl_order_id, trigger_paise, from_paise(trigger_paise))
         return True
 
     async def modify_sl_order(
-        self, sl_order_id: str, new_trigger_price_inr: float, tick_size_inr: float = 0.05
+        self, sl_order_id: str, new_trigger_price_inr: float, tick_size_inr: float = 0.05, exit_side: str = "SHORT"
     ) -> bool:
-        return await asyncio.to_thread(self._modify_sl_sync, sl_order_id, new_trigger_price_inr, tick_size_inr)
+        return await asyncio.to_thread(self._modify_sl_sync, sl_order_id, new_trigger_price_inr, tick_size_inr, exit_side)
 
     async def cancel_order(self, order_id: str) -> bool:
         await asyncio.to_thread(self.api.cancel_order, order_id)

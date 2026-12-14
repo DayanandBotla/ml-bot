@@ -47,6 +47,7 @@ class Position:
     signal_direction: str = ""
     breakeven_locked: bool = False
     last_sl_modify_monotonic: float = 0.0
+    sl_breach_since_monotonic: float = 0.0
 
 
 @dataclass
@@ -71,7 +72,8 @@ class ExecutionEngine:
     """
     Strict, race-condition-free execution & risk state machine.
     - All order transitions guarded by `asyncio.Lock`.
-    - Mandatory server-side Stop-Loss attached immediately after fill (emergency market exit if SL fails).
+    - Mandatory server-side Stop-Loss (SL-LMT by default) attached immediately after fill
+      (emergency market exit if SL fails; client-side market fallback if the SL-LMT is skipped).
     - Breakeven profit lock + rate-limited trailing Stop-Loss.
     - Daily loss cap, max trade cap, consecutive loss circuit breaker, and post-loss cooldown.
     """
@@ -395,14 +397,9 @@ class ExecutionEngine:
                     await self._close_position(ltp, now, reason="TARGET_HIT")
                     return
                 if ltp <= pos.sl_price:
-                    if self.broker.is_live:
-                        st = await self.broker.get_order_status(pos.sl_order_id)
-                        if st and st.get("status") in ("COMPLETED", "COMPLETE", "TRADED", "FILLED"):
-                            exit_px = float(st.get("avg_price_inr") or pos.sl_price)
-                            await self._close_position(exit_px, now, reason="BROKER_SL_FILLED", sl_already_triggered=True)
-                        return
-                    await self._close_position(ltp, now, reason="SL_HIT", sl_already_triggered=True)
+                    await self._handle_sl_breach(pos, ltp, now)
                     return
+                pos.sl_breach_since_monotonic = 0.0
 
                 gain_pct = (pos.highest_seen - pos.entry_price) / pos.entry_price
                 if not pos.breakeven_locked and gain_pct >= be_trigger:
@@ -420,14 +417,9 @@ class ExecutionEngine:
                     await self._close_position(ltp, now, reason="TARGET_HIT")
                     return
                 if ltp >= pos.sl_price:
-                    if self.broker.is_live:
-                        st = await self.broker.get_order_status(pos.sl_order_id)
-                        if st and st.get("status") in ("COMPLETED", "COMPLETE", "TRADED", "FILLED"):
-                            exit_px = float(st.get("avg_price_inr") or pos.sl_price)
-                            await self._close_position(exit_px, now, reason="BROKER_SL_FILLED", sl_already_triggered=True)
-                        return
-                    await self._close_position(ltp, now, reason="SL_HIT", sl_already_triggered=True)
+                    await self._handle_sl_breach(pos, ltp, now)
                     return
+                pos.sl_breach_since_monotonic = 0.0
 
                 gain_pct = (pos.entry_price - pos.lowest_seen) / pos.entry_price
                 if not pos.breakeven_locked and gain_pct >= be_trigger:
@@ -440,9 +432,36 @@ class ExecutionEngine:
                     if trail_sl < pos.sl_price and (now_mono - pos.last_sl_modify_monotonic) >= self.cfg.sl_modify_min_interval_sec:
                         await self._safe_modify_sl(pos, trail_sl, now_mono, tag="TRAIL_SL")
 
+    async def _handle_sl_breach(self, pos: Position, ltp: float, now: datetime) -> None:
+        """
+        LTP is at/through the stop. Paper: exit at LTP. Live: the broker SL-LMT should fill; if it is still
+        unfilled `sl_fallback_sec` after the breach (limit skipped in a fast move), cancel it and market-exit.
+        """
+        if not self.broker.is_live:
+            await self._close_position(ltp, now, reason="SL_HIT", sl_already_triggered=True)
+            return
+        mono = time.monotonic()
+        if pos.sl_breach_since_monotonic <= 0.0:
+            pos.sl_breach_since_monotonic = mono
+        st = await self.broker.get_order_status(pos.sl_order_id)
+        if st and st.get("status") in ("COMPLETED", "COMPLETE", "TRADED", "FILLED"):
+            exit_px = float(st.get("avg_price_inr") or pos.sl_price)
+            await self._close_position(exit_px, now, reason="BROKER_SL_FILLED", sl_already_triggered=True)
+            return
+        if mono - pos.sl_breach_since_monotonic >= self.cfg.sl_fallback_sec:
+            self._emit(
+                "WARN",
+                f"Stop {pos.sl_price:.2f} breached for {mono - pos.sl_breach_since_monotonic:.1f}s and broker SL "
+                f"is {st.get('status') if st else 'UNKNOWN'} -> cancelling SL and market-exiting.",
+            )
+            await self._close_position(ltp, now, reason="SL_LIMIT_FALLBACK")
+
     async def _safe_modify_sl(self, pos: Position, new_sl: float, now_mono: float, tag: str) -> bool:
         try:
-            await self.broker.modify_sl_order(pos.sl_order_id, new_sl, pos.tick_size_inr or self.cfg.tick_size_inr)
+            exit_side = "SHORT" if pos.side == "LONG" else "LONG"
+            await self.broker.modify_sl_order(
+                pos.sl_order_id, new_sl, pos.tick_size_inr or self.cfg.tick_size_inr, exit_side=exit_side
+            )
             pos.sl_price = new_sl
             pos.last_sl_modify_monotonic = now_mono
             self._emit("INFO", f"{tag}: {pos.symbol} SL updated -> {new_sl:.2f}")
