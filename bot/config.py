@@ -78,8 +78,8 @@ class BotConfig:
     # Candle & Model Parameters
     timeframe_minutes: int = field(default_factory=lambda: int(os.getenv("TIMEFRAME_MINUTES", "5")))
     min_history_bars: int = 60
-    min_signal_prob: float = field(default_factory=lambda: float(os.getenv("MIN_SIGNAL_PROB", "0.80")))
-    allow_short: bool = field(default_factory=lambda: _env_bool("ALLOW_SHORT", False))
+    min_signal_prob: float = field(default_factory=lambda: float(os.getenv("MIN_SIGNAL_PROB", "0.35")))
+    allow_short: bool = field(default_factory=lambda: _env_bool("ALLOW_SHORT", True))
     # H2: never take a trade whose calibrated win probability is below break-even after costs.
     # p_min = (SL + cost) / (TARGET + SL) + EV_MARGIN, using the label's spot SL/TARGET and EV_COST_PCT, the
     # round-trip cost expressed as a fraction of the signal instrument's price.
@@ -88,8 +88,8 @@ class BotConfig:
     ev_margin: float = field(default_factory=lambda: float(os.getenv("EV_MARGIN", "0.02")))
 
     # Strict Risk & Trade Geometry (fractional decimals: 0.0040 == 0.40%)
-    sl_pct: float = field(default_factory=lambda: float(os.getenv("SL_PCT", "0.0040")))
-    target_pct: float = field(default_factory=lambda: float(os.getenv("TARGET_PCT", "0.0050")))
+    sl_pct: float = field(default_factory=lambda: float(os.getenv("SL_PCT", "0.0020")))
+    target_pct: float = field(default_factory=lambda: float(os.getenv("TARGET_PCT", "0.0030")))
     breakeven_trigger_pct: float = field(default_factory=lambda: float(os.getenv("BREAKEVEN_TRIGGER_PCT", "0.0025")))
     trail_step_pct: float = field(default_factory=lambda: float(os.getenv("TRAIL_STEP_PCT", "0.0015")))
     slippage_and_cost_pct: float = field(default_factory=lambda: float(os.getenv("SLIPPAGE_AND_COST_PCT", "0.0005")))
