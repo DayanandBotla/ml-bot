@@ -75,12 +75,15 @@ class BotRuntime:
         self.model_block_reason: Optional[str] = None
         self.ws_clients: set[WebSocket] = set()
 
-        self.aggregator = LiveCandleAggregator(timeframe_minutes=self.cfg.timeframe_minutes)
+        self.aggregator = LiveCandleAggregator(
+            timeframe_minutes=self.cfg.timeframe_minutes, flush_grace_sec=self.cfg.bar_flush_grace_sec
+        )
         self.sahi_adapter: Optional[SahiBrokerAdapter] = None
         self.feed_runner = None
         self.engine: Optional[ExecutionEngine] = None
         self.last_spread_pct: Optional[float] = None
         self._last_tick_mono: float = 0.0
+        self._last_signal_tick_mono: float = 0.0  # M6: staleness of the signal feed, not of any instrument
         self._stale_warned: bool = False
         self._last_broadcast_mono: float = 0.0
         self._watchdog_task: Optional[asyncio.Task] = None
@@ -270,12 +273,8 @@ class BotRuntime:
                 # Close quiet forming candles on schedule even when no tick arrives in the new bar
                 flushed_df = self.aggregator.flush_if_due(ist_now)
                 if flushed_df is not None and len(flushed_df) >= self.cfg.min_history_bars:
-                    try:
-                        await self._score_closed_candle(flushed_df, ist_now)
-                    except Exception as exc:
-                        log.exception("Scoring failed")
-                        self.push_event("ERROR", f"Signal scoring failed for bar {flushed_df.index[-1]}: {exc!r}")
-                    await self.broadcast_state(force=True)
+                    # scored in its own task: the REST refresh (H10) must not delay EOD/kill-switch handling below
+                    asyncio.create_task(self._score_and_broadcast(flushed_df, ist_now))
 
                 # H12: Sahi tokens expire at 06:00 IST; refresh before the session instead of failing on the first order
                 if (
@@ -310,11 +309,11 @@ class BotRuntime:
                 # Stale-feed watchdog during live market hours
                 if (
                     self.cfg.mode in ("LIVE", "PAPER")
-                    and self._last_tick_mono > 0
+                    and self._last_signal_tick_mono > 0
                     and dt_time(9, 15) <= ist_now.time() <= dt_time(15, 25)
                 ):
-                    age = time.monotonic() - self._last_tick_mono
-                    if age > 15.0 and not self._stale_warned:
+                    age = time.monotonic() - self._last_signal_tick_mono
+                    if age > self.cfg.max_tick_staleness_sec and not self._stale_warned:
                         self._stale_warned = True
                         self.feed_status = "STALE_FEED"
                         self.push_event("WARN", f"Tick feed stale for {age:.0f}s during market hours.")
@@ -325,6 +324,14 @@ class BotRuntime:
             log.exception("Watchdog crashed")
             self.push_event("ERROR", f"Watchdog crashed: {exc!r} -> restarting watchdog.")
             self._watchdog_task = asyncio.create_task(self._watchdog_loop())
+
+    async def _score_and_broadcast(self, closed_df: pd.DataFrame, ts: datetime) -> None:
+        try:
+            await self._score_closed_candle(closed_df, ts)
+        except Exception as exc:
+            log.exception("Scoring failed")
+            self.push_event("ERROR", f"Signal scoring failed for bar {closed_df.index[-1]}: {exc!r}")
+        await self.broadcast_state(force=True)
 
     async def on_instrument_tick(
         self,
@@ -338,9 +345,6 @@ class BotRuntime:
             return
 
         self._last_tick_mono = time.monotonic()
-        if self._stale_warned:
-            self._stale_warned = False
-            self.feed_status = "CONNECTED"
         if spread_pct is not None:
             self.last_spread_pct = spread_pct
 
@@ -364,6 +368,10 @@ class BotRuntime:
 
         closed_now = False
         if is_signal_tick:
+            self._last_signal_tick_mono = time.monotonic()
+            if self._stale_warned:
+                self._stale_warned = False
+                self.feed_status = "CONNECTED"
             vol_delta = self.aggregator.compute_volume_delta(ts, volume_today, fallback_delta=0.0)
             closed_df = self.aggregator.add_tick(ts, ltp, vol_delta)
             closed_now = closed_df is not None and len(closed_df) >= self.cfg.min_history_bars
@@ -379,7 +387,42 @@ class BotRuntime:
     async def on_tick(self, ts: datetime, ltp: float, volume_today: Optional[float]) -> None:
         await self.on_instrument_tick(0, ts, ltp, volume_today, None)
 
+    async def _refresh_closed_bars(self, closed_df: pd.DataFrame) -> tuple[pd.DataFrame, bool]:
+        """
+        H10: the model was trained on broker REST candles, so score on them too. Pull the last few closed
+        candles from REST and let them override tick-built bars (also repairs gaps (M6) and late ticks (M7)).
+        Returns (bars, last_bar_confirmed_by_rest).
+        """
+        if self.cfg.mode not in ("LIVE", "PAPER") or not self.cfg.rest_bar_refresh or self.engine is None:
+            return closed_df, False
+        sig_id = self.cfg.signal_instrument_id if self.cfg.signal_underlying_mode else self.cfg.instrument_id
+        if sig_id <= 0:
+            return closed_df, False
+        last_ts = closed_df.index[-1]
+        deadline = time.monotonic() + max(0.0, self.cfg.rest_bar_wait_sec)
+        while True:
+            try:
+                rest = await self.engine.broker.get_historical_candles(sig_id, self.cfg.timeframe_minutes, bars=30)
+            except Exception as exc:
+                self.push_event("WARN", f"REST candle refresh failed ({exc!r}); scoring tick-built bar.")
+                return closed_df, False
+            if rest is not None and not rest.empty and last_ts in rest.index:
+                cutoff = last_ts + pd.Timedelta(minutes=self.cfg.timeframe_minutes)
+                changed = self.aggregator.merge_history(rest[rest.index <= last_ts], before=cutoff)
+                if changed:
+                    log.info("REST refresh replaced %d tick-built bars up to %s", changed, last_ts)
+                return self.aggregator.history_df(), True
+            if time.monotonic() >= deadline:
+                return closed_df, False
+            await asyncio.sleep(1.0)
+
     async def _score_closed_candle(self, closed_df: pd.DataFrame, ts: datetime) -> None:
+        was_partial = self.aggregator.last_closed_is_partial()
+        closed_df, confirmed = await self._refresh_closed_bars(closed_df)
+        if was_partial and not confirmed:
+            # M10: first bar after a restart missed its opening ticks; its OHLC is wrong
+            self.push_event("INFO", f"Bar {closed_df.index[-1]} skipped: partial first bar after start, no REST copy.")
+            return
         feat_df = build_features(closed_df)
         latest = feat_df[self.feature_cols].iloc[[-1]]
         if latest.isna().any().any():
@@ -424,7 +467,11 @@ class BotRuntime:
             bars_since_loss = max(
                 0, int((ts - self.engine.stats.last_loss_time).total_seconds() // (self.cfg.timeframe_minutes * 60))
             )
-        tick_age = (time.monotonic() - self._last_tick_mono) if self._last_tick_mono > 0 else None
+        tick_age = (time.monotonic() - self._last_signal_tick_mono) if self._last_signal_tick_mono > 0 else None
+        # M6: never enter on a stale signal feed, whether or not the spread filter is enabled
+        if self.cfg.mode in ("LIVE", "PAPER") and tick_age is not None and tick_age > self.cfg.max_tick_staleness_sec:
+            self.push_event("WARN", f"Signal SKIPPED ({sig_side}): signal feed stale for {tick_age:.0f}s")
+            return
 
         decision = evaluate_signal_filters(
             sig_side,

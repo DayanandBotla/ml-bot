@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 from datetime import datetime, timedelta
 
+import pandas as pd
 import pytest
 
 from bot.config import BotConfig
@@ -438,3 +439,91 @@ def test_ev_gate_raises_threshold_to_break_even():
         assert await eng.on_signal("LONG", 0.47, T0) is True
 
     asyncio.run(_run())
+
+
+# ---------------------------------------------------------------------------
+# H10 / M6 / M7 / M10: bar construction
+# ---------------------------------------------------------------------------
+def test_h10_merge_history_overrides_tick_bars_but_not_forming_bar():
+    from datetime import datetime
+    from bot.candle_aggregator import LiveCandleAggregator
+
+    agg = LiveCandleAggregator(timeframe_minutes=5)
+    agg.add_tick(datetime(2026, 12, 14, 9, 15, 0), 100.0)
+    agg.add_tick(datetime(2026, 12, 14, 9, 17, 0), 101.0)
+    closed = agg.add_tick(datetime(2026, 12, 14, 9, 20, 1), 102.0)
+    assert closed is not None and closed["high"].iloc[-1] == 101.0
+
+    rest = pd.DataFrame(
+        {"open": [99.0, 102.0], "high": [105.0, 103.0], "low": [98.0, 101.0], "close": [101.5, 102.5], "volume": [0, 0]},
+        index=pd.to_datetime(["2026-12-14 09:15", "2026-12-14 09:20"]),
+    )
+    changed = agg.merge_history(rest)
+    assert changed == 1  # 09:20 is the forming bar and must not be touched
+    df = agg.history_df()
+    assert list(df.index) == [pd.Timestamp("2026-12-14 09:15")]
+    assert df["high"].iloc[-1] == 105.0 and df["close"].iloc[-1] == 101.5
+    assert agg.current_bar["datetime"] == datetime(2026, 12, 14, 9, 20)
+
+
+def test_m7_flush_waits_for_grace():
+    from datetime import datetime
+    from bot.candle_aggregator import LiveCandleAggregator
+
+    agg = LiveCandleAggregator(timeframe_minutes=5, flush_grace_sec=2.0)
+    agg.add_tick(datetime(2026, 12, 14, 9, 15, 0), 100.0)
+    assert agg.flush_if_due(datetime(2026, 12, 14, 9, 20, 1)) is None
+    assert agg.flush_if_due(datetime(2026, 12, 14, 9, 20, 3)) is not None
+
+
+def test_m10_first_bar_after_start_is_flagged_partial():
+    from datetime import datetime
+    from bot.candle_aggregator import LiveCandleAggregator
+
+    agg = LiveCandleAggregator(timeframe_minutes=5)
+    agg.add_tick(datetime(2026, 12, 14, 9, 17, 30), 100.0)
+    agg.add_tick(datetime(2026, 12, 14, 9, 20, 0), 101.0)
+    assert agg.last_closed_is_partial()
+    agg.add_tick(datetime(2026, 12, 14, 9, 25, 0), 101.0)
+    assert not agg.last_closed_is_partial()
+    # REST copy repairs it
+    agg2 = LiveCandleAggregator(timeframe_minutes=5)
+    agg2.add_tick(datetime(2026, 12, 14, 9, 17, 30), 100.0)
+    agg2.add_tick(datetime(2026, 12, 14, 9, 20, 0), 101.0)
+    rest = pd.DataFrame({"open": [99.0], "high": [100.5], "low": [98.0], "close": [100.0], "volume": [0]},
+                        index=pd.to_datetime(["2026-12-14 09:15"]))
+    agg2.merge_history(rest)
+    assert not agg2.last_closed_is_partial()
+
+
+def test_h10_runtime_scores_on_rest_bar_and_waits_for_it(monkeypatch):
+    from datetime import datetime
+    from types import SimpleNamespace
+    from bot.main import BotRuntime
+
+    rt = BotRuntime()
+    rt.cfg.mode = "PAPER"
+    rt.cfg.signal_underlying_mode = True
+    rt.cfg.signal_instrument_id = 26000
+    rt.cfg.rest_bar_wait_sec = 0.0
+    rt.aggregator.add_tick(datetime(2026, 12, 14, 9, 15, 0), 100.0)
+    closed = rt.aggregator.add_tick(datetime(2026, 12, 14, 9, 20, 0), 101.0)
+
+    calls = []
+
+    async def fake_hist(iid, tf, bars=30):
+        calls.append(iid)
+        return pd.DataFrame({"open": [99.0], "high": [110.0], "low": [90.0], "close": [100.0], "volume": [0]},
+                            index=pd.to_datetime(["2026-12-14 09:15"]))
+
+    rt.engine = SimpleNamespace(broker=SimpleNamespace(get_historical_candles=fake_hist))
+    df, confirmed = asyncio.run(rt._refresh_closed_bars(closed))
+    assert confirmed and calls == [26000]
+    assert df["high"].iloc[-1] == 110.0
+
+    async def missing(iid, tf, bars=30):
+        return pd.DataFrame()
+
+    rt.engine = SimpleNamespace(broker=SimpleNamespace(get_historical_candles=missing))
+    df2, confirmed2 = asyncio.run(rt._refresh_closed_bars(closed))
+    assert not confirmed2

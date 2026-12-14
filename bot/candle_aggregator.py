@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Optional
 import pandas as pd
 
@@ -13,9 +13,13 @@ class LiveCandleAggregator:
     - Supports preloading warm-up history bars on startup.
     """
 
-    def __init__(self, timeframe_minutes: int = 5, max_bars: int = 240):
+    def __init__(self, timeframe_minutes: int = 5, max_bars: int = 240, flush_grace_sec: float = 0.0):
         self.tf = timeframe_minutes
         self.max_bars = max_bars
+        # M7: wait this long past the bucket boundary before closing a quiet bar, so late ticks still land in it
+        self.flush_grace_sec = max(0.0, float(flush_grace_sec))
+        # M10: the first bar after a (re)start may have missed ticks from before the process came up
+        self._seen_first_live_bar = False
         self.history: list[dict] = []
         self.current_bar: Optional[dict] = None
         self._last_cum_volume: Optional[float] = None
@@ -77,11 +81,16 @@ class LiveCandleAggregator:
                 "close": float(price),
                 "volume": max(0.0, float(volume_delta)),
             }
+            if not self._seen_first_live_bar:
+                # M10: started mid-bucket -> open/high/low before the first tick are unknown
+                self._seen_first_live_bar = True
+                if ts > bucket:
+                    self.current_bar["partial"] = True
         elif bucket > self.current_bar["datetime"]:
             if not self.history or self.history[-1]["datetime"] < self.current_bar["datetime"]:
                 self.history.append(self.current_bar)
                 self.history = self.history[-self.max_bars :]
-            closed_df = pd.DataFrame(self.history).set_index("datetime")
+            closed_df = self.history_df()
 
             self.current_bar = {
                 "datetime": bucket,
@@ -103,13 +112,51 @@ class LiveCandleAggregator:
         """Close the forming candle once wall-clock time crosses into the next bucket (quiet-bar protection)."""
         if self.current_bar is None:
             return None
-        if self._bucket(now_ts) <= self.current_bar["datetime"]:
+        if self._bucket(now_ts - timedelta(seconds=self.flush_grace_sec)) <= self.current_bar["datetime"]:
             return None
         if not self.history or self.history[-1]["datetime"] < self.current_bar["datetime"]:
             self.history.append(self.current_bar)
             self.history = self.history[-self.max_bars :]
         self.current_bar = None
-        return pd.DataFrame(self.history).set_index("datetime")
+        return self.history_df()
+
+    def last_closed_is_partial(self) -> bool:
+        """M10: True when the newest closed bar was built from an incomplete set of ticks."""
+        return bool(self.history and self.history[-1].get("partial"))
+
+    def merge_history(self, df: pd.DataFrame, before: Optional[datetime] = None) -> int:
+        """
+        H10: overwrite/insert closed bars with broker REST candles (the source the model was trained on).
+        Only bars strictly earlier than `before` (default: the forming bar) are touched. Returns bars changed.
+        """
+        if df is None or df.empty:
+            return 0
+        cutoff = before
+        if cutoff is None and self.current_bar is not None:
+            cutoff = self.current_bar["datetime"]
+        by_ts = {b["datetime"]: b for b in self.history}
+        changed = 0
+        for idx, row in df.sort_index().iterrows():
+            ts = idx.to_pydatetime() if hasattr(idx, "to_pydatetime") else idx
+            if cutoff is not None and ts >= cutoff:
+                continue
+            bar = {
+                "datetime": ts,
+                "open": float(row["open"]),
+                "high": float(row["high"]),
+                "low": float(row["low"]),
+                "close": float(row["close"]),
+                "volume": float(row.get("volume", 0.0)),
+            }
+            old = by_ts.get(ts)
+            if old is None or any(abs(old[k] - bar[k]) > 1e-9 for k in ("open", "high", "low", "close")) or old.get("partial"):
+                changed += 1
+            by_ts[ts] = bar
+        self.history = [by_ts[k] for k in sorted(by_ts)][-self.max_bars :]
+        return changed
+
+    def history_df(self) -> pd.DataFrame:
+        return pd.DataFrame(self.history).drop(columns=["partial"], errors="ignore").set_index("datetime")
 
     def get_recent_candles(self, limit: int = 40) -> list[dict]:
         """Returns recent closed bars + live forming bar for UI chart rendering."""

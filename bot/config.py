@@ -137,6 +137,11 @@ class BotConfig:
     max_spread_pct: float = field(default_factory=lambda: float(os.getenv("MAX_SPREAD_PCT", "0.0020")))
     max_tick_staleness_sec: float = field(default_factory=lambda: float(os.getenv("MAX_TICK_STALENESS_SEC", "15.0")))
 
+    # H10/M7/M10: bar construction in PAPER/LIVE
+    rest_bar_refresh: bool = field(default_factory=lambda: _env_bool("REST_BAR_REFRESH", True))
+    rest_bar_wait_sec: float = field(default_factory=lambda: float(os.getenv("REST_BAR_WAIT_SEC", "4.0")))
+    bar_flush_grace_sec: float = field(default_factory=lambda: float(os.getenv("BAR_FLUSH_GRACE_SEC", "2.0")))
+
     enable_dynamic_sizing: bool = field(default_factory=lambda: _env_bool("ENABLE_DYNAMIC_SIZING", False))
     max_risk_per_trade_inr: float = field(default_factory=lambda: float(os.getenv("MAX_RISK_PER_TRADE_INR", "1000.0")))
 
