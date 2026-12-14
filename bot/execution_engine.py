@@ -668,6 +668,23 @@ class ExecutionEngine:
                 await self._close_position(ltp, now, reason="TIME_STOP")
                 return
 
+            # M5: the daily loss cap counts the open trade (net of estimated exit costs), not only closed ones
+            if self.cfg.max_daily_loss_inr > 0:
+                est_fees = self._compute_fees_inr(
+                    pos.entry_price, ltp, pos.qty, side=pos.side, segment=pos.exchange_segment, symbol=pos.symbol
+                )
+                day_total = self.stats.realized_pnl + self.unrealized_pnl() - est_fees
+                if day_total <= -self.cfg.max_daily_loss_inr:
+                    self._emit(
+                        "ERROR",
+                        f"DAILY LOSS LIMIT reached intra-trade (realized {self.stats.realized_pnl:+.2f} + open "
+                        f"{self.unrealized_pnl():+.2f} - est. costs {est_fees:.2f}) -> flattening.",
+                    )
+                    await self._close_position(ltp, now, reason="DAILY_LOSS_LIMIT")
+                    if self.position is None and self.state != BotState.KILL_SWITCH:
+                        self.state = BotState.KILL_SWITCH
+                    return
+
             if pos.exit_mode == "SPOT":
                 # Exits are driven by spot levels (on_underlying_tick); the premium side only enforces the
                 # broker disaster stop.

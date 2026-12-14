@@ -707,3 +707,19 @@ def test_m4_dynamic_sizing_does_not_force_a_lot():
 
     cfg = _cfg(enable_dynamic_sizing=True, sl_pct=0.01, lot_size=65, max_risk_per_trade_inr=100.0)
     assert compute_position_qty(1000.0, cfg) == 0
+
+
+def test_m5_daily_loss_counts_open_trade():
+    async def _run():
+        broker = FakeLiveBroker(fill_price=100.0)
+        eng = ExecutionEngine(_cfg(max_daily_loss_inr=500.0, sl_pct=0.5), broker)
+        assert await eng.on_signal("LONG", 0.9, T0)
+        eng.stats.realized_pnl = -300.0
+        await eng.on_tick(98.0, T0 + timedelta(minutes=1))  # open -130: total -430, still inside
+        assert eng.position is not None
+        await eng.on_tick(96.0, T0 + timedelta(minutes=2))  # open -260: total -560
+        assert eng.position is None
+        assert eng.state == BotState.KILL_SWITCH
+        assert eng.stats.trade_log[-1]["reason"] == "DAILY_LOSS_LIMIT"
+
+    asyncio.run(_run())
