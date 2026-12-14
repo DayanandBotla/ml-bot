@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Callable, Optional
 
 from bot.config import BotConfig, now_ist
-from bot.sahi_broker import BrokerAdapter, PaperBrokerAdapter, from_paise, to_paise
+from bot.sahi_broker import BrokerAdapter, MarketFillResult, OrderStateUnknown, PaperBrokerAdapter, from_paise, to_paise
 
 log = logging.getLogger("execution")
 
@@ -238,6 +238,7 @@ class ExecutionEngine:
         be_trigger_override: Optional[float] = None,
         trail_step_override: Optional[float] = None,
         signal_direction: Optional[str] = None,
+        ref_price: Optional[float] = None,
     ) -> bool:
         async with self._lock:
             self._rollover_if_new_day(now)
@@ -262,17 +263,38 @@ class ExecutionEngine:
                     qty=order_qty,
                     product=self.cfg.product,
                 )
+            except OrderStateUnknown as exc:
+                # The order may be filled at the broker. Never assume FLAT: adopt it if the broker shows it, else halt.
+                self._emit("ERROR", f"Entry order state UNKNOWN ({exc}) -> checking broker positions.")
+                fill = await self._adopt_unknown_entry(target_symbol, exc, order_qty)
+                if fill is None:
+                    self.state = BotState.KILL_SWITCH
+                    self._emit(
+                        "ERROR",
+                        f"Could not confirm entry for {target_symbol}; KILL SWITCH. Check the broker for an open position!",
+                    )
+                    return False
             except Exception as exc:
-                self._emit("ERROR", f"Entry order FAILED: {exc}")
+                self._emit("ERROR", f"Entry order FAILED (nothing placed): {exc}")
                 return False
 
             entry_oid = fill.order_id
             fill_price = fill.fill_price_inr
             filled_qty = fill.filled_qty
 
-            if fill_price <= 0 or filled_qty <= 0:
-                self._emit("ERROR", f"Invalid fill ({fill_price} / qty={filled_qty}) for order {entry_oid}. Aborting.")
+            if filled_qty <= 0:
+                self._emit("ERROR", f"Entry order {entry_oid} returned 0 filled qty. Nothing to protect.")
                 return False
+            if fill_price <= 0:
+                # Quantity IS filled: protect it with an estimated price rather than walking away unprotected.
+                est = float(ref_price or 0.0) or self.last_ltp
+                if est <= 0:
+                    self._emit("ERROR", f"Filled x{filled_qty} on {entry_oid} with no price and no reference -> emergency exit.")
+                    await self._emergency_exit(target_segment, target_symbol, "SHORT" if side == "LONG" else "LONG", filled_qty)
+                    self.state = BotState.KILL_SWITCH
+                    return False
+                self._emit("WARN", f"Fill price missing for {entry_oid}; using reference price {est:.2f} for SL/target.")
+                fill_price = est
 
             if side == "LONG":
                 sl_price = self._snap(fill_price * (1.0 - sl_pct), target_tick)
@@ -295,16 +317,7 @@ class ExecutionEngine:
                 )
             except Exception as exc:
                 self._emit("ERROR", f"CRITICAL: Broker SL failed ({exc}). Executing EMERGENCY EXIT for x{filled_qty}!")
-                try:
-                    await self.broker.place_market_order_verified(
-                        exchange_segment=target_segment,
-                        symbol=target_symbol,
-                        side=exit_side,
-                        qty=filled_qty,
-                        product=self.cfg.product,
-                    )
-                except Exception as exit_err:
-                    self._emit("ERROR", f"EMERGENCY EXIT ALSO FAILED ({exit_err}). CHECK BROKER APP IMMEDIATELY!")
+                await self._emergency_exit(target_segment, target_symbol, exit_side, filled_qty)
                 self.state = BotState.KILL_SWITCH
                 return False
 
@@ -338,6 +351,34 @@ class ExecutionEngine:
                 f"OPENED {side} {target_segment}:{target_symbol} x{filled_qty} @ {fill_price:.2f} | SL={sl_price:.2f} | TGT={target_price:.2f} | ML={prob:.1%}",
             )
             return True
+
+    async def _emergency_exit(self, segment: str, symbol: str, exit_side: str, qty: int) -> bool:
+        try:
+            await self.broker.place_market_order_verified(
+                exchange_segment=segment, symbol=symbol, side=exit_side, qty=qty, product=self.cfg.product
+            )
+            return True
+        except Exception as exit_err:
+            self._emit("ERROR", f"EMERGENCY EXIT FAILED ({exit_err}). CHECK BROKER APP IMMEDIATELY!")
+            return False
+
+    async def _adopt_unknown_entry(self, symbol: str, exc: OrderStateUnknown, requested_qty: int) -> Optional[MarketFillResult]:
+        """After an ambiguous entry, adopt the position if the broker shows it, so it gets a stop."""
+        try:
+            positions = await self.broker.get_open_positions()
+        except Exception as pos_exc:
+            self._emit("ERROR", f"Position lookup after unknown entry failed: {pos_exc}")
+            return None
+        for row in positions:
+            if str(row.get("symbol") or "").upper() != symbol.upper():
+                continue
+            net = abs(int(row.get("net_qty") or 0))
+            if net <= 0:
+                continue
+            avg_paise = row.get("buy_avg_price") or row.get("average_price") or row.get("avg_price") or 0
+            self._emit("WARN", f"Adopting broker position {symbol} x{net} after unknown entry state.")
+            return MarketFillResult(order_id=exc.order_id or "UNKNOWN", fill_price_inr=from_paise(avg_paise), filled_qty=net)
+        return None
 
     async def on_broker_order_update(self, order: dict) -> None:
         async with self._lock:

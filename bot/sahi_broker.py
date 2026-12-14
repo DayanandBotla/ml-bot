@@ -60,6 +60,18 @@ def sl_limit_price_inr(
     return from_paise(to_paise(raw, tick_size_inr))
 
 
+class OrderNotPlaced(RuntimeError):
+    """The broker confirmed no order exists / nothing was filled. Safe to stay flat."""
+
+
+class OrderStateUnknown(RuntimeError):
+    """An order may be live or filled at the broker, but its state could not be confirmed."""
+
+    def __init__(self, message: str, order_id: Optional[str] = None):
+        super().__init__(message)
+        self.order_id = order_id
+
+
 @dataclass
 class MarketFillResult:
     order_id: str
@@ -421,9 +433,46 @@ class SahiBrokerAdapter(BrokerAdapter):
     async def connect(self) -> dict:
         return await asyncio.to_thread(self._authenticate_sync)
 
+    _FILLED = ("COMPLETED", "COMPLETE", "TRADED", "FILLED")
+    _DEAD = ("REJECTED", "CANCELLED")
+
+    def _order_book_ids(self) -> Optional[set[str]]:
+        """Snapshot of today's order ids, or None if the order book cannot be read."""
+        try:
+            rows = (self.api.get_order_list() or {}).get("orders") or []
+            return {str(r.get("order_id")) for r in rows if r.get("order_id") is not None}
+        except Exception as exc:
+            log.warning("[SAHI] Order book snapshot failed: %s", exc)
+            return None
+
+    def _find_new_order(self, pre_ids: set[str], symbol: str, txn: str, qty: int) -> Optional[str]:
+        """Find an order for symbol/txn/qty that appeared after `pre_ids` was taken."""
+        rows = (self.api.get_order_list() or {}).get("orders") or []
+        for r in reversed(rows):
+            oid = str(r.get("order_id") or "")
+            if not oid or oid in pre_ids:
+                continue
+            if str(r.get("symbol") or "").upper() != symbol.upper():
+                continue
+            if str(r.get("txn_type") or "").upper() not in ("", txn.upper()):
+                continue
+            if r.get("qty") is not None and int(r.get("qty") or 0) != int(qty):
+                continue
+            return oid
+        return None
+
     def _place_and_verify_market_sync(
         self, exchange_segment: str, symbol: str, side: str, qty: int, product: str
     ) -> MarketFillResult:
+        """
+        Place a market order and return its verified fill.
+
+        Contract with the engine (C2):
+          - Any exception raised BEFORE the order could have reached the broker -> plain exception (safe: nothing placed).
+          - After the POST, the result is either a verified fill, an OrderNotPlaced (confirmed absent from the
+            order book), or an OrderStateUnknown (the order may be live/filled; caller must treat it as a possible
+            open position). Transient errors while polling never turn a filled order into a "failed" one.
+        """
         from sahiapi import SahiAPI
 
         # Skip global cfg lot/freeze rejection when trading a dynamically resolved option contract
@@ -432,58 +481,111 @@ class SahiBrokerAdapter(BrokerAdapter):
         elif qty <= 0:
             raise ValueError(f"Order qty must be positive, got {qty}")
         txn = SahiAPI.TXN_TYPE_BUY if side == "LONG" else SahiAPI.TXN_TYPE_SELL
-        resp = self.api.place_order(
-            exchange_segment=exchange_segment,
-            symbol=symbol,
-            txn_type=txn,
-            qty=int(qty),
-            order_type=SahiAPI.ORDER_TYPE_MARKET,
-            product=product,
-            validity=SahiAPI.VALIDITY_DAY,
-            price=0,
-            market_protection=-1,
-        )
-        order_id = self._extract_order_id(resp)
+        pre_ids = self._order_book_ids()
+
+        order_id: Optional[str] = None
+        try:
+            resp = self.api.place_order(
+                exchange_segment=exchange_segment,
+                symbol=symbol,
+                txn_type=txn,
+                qty=int(qty),
+                order_type=SahiAPI.ORDER_TYPE_MARKET,
+                product=product,
+                validity=SahiAPI.VALIDITY_DAY,
+                price=0,
+                market_protection=-1,
+            )
+            order_id = self._extract_order_id(resp)
+        except Exception as place_exc:
+            if self._is_rejected_before_placement(place_exc):
+                raise
+            # The POST may have reached Sahi (timeout / dropped connection). Look for it in the order book.
+            if pre_ids is None:
+                raise OrderStateUnknown(
+                    f"place_order failed ({place_exc}) and the order book could not be snapshotted; "
+                    f"a {side} {symbol} x{qty} order may be live."
+                ) from place_exc
+            for _ in range(4):
+                time.sleep(0.5)
+                try:
+                    order_id = self._find_new_order(pre_ids, symbol, txn, qty)
+                except Exception as book_exc:
+                    log.warning("[SAHI] Order book lookup failed: %s", book_exc)
+                    continue
+                if order_id:
+                    log.warning("[SAHI] place_order raised (%s) but order %s exists; adopting it.", place_exc, order_id)
+                    break
+            if not order_id:
+                raise OrderNotPlaced(f"place_order failed ({place_exc}); no matching order in the book.") from place_exc
 
         filled_qty = 0
         fill_price_inr = 0.0
         last_status = ""
         last_detail: dict = {}
+        read_ok = False
 
         for _ in range(10):
             time.sleep(0.3)
-            last_detail = self.api.get_order_detail(order_id)
+            try:
+                last_detail = self.api.get_order_detail(order_id)
+            except Exception as poll_exc:
+                log.warning("[SAHI] get_order_detail(%s) failed during poll: %s", order_id, poll_exc)
+                continue
+            read_ok = True
             last_status = str(last_detail.get("status", "")).upper()
-            if last_status in ("COMPLETED", "COMPLETE", "TRADED", "FILLED"):
+            if last_status in self._FILLED:
                 filled_qty, fill_price_inr = self._resolve_fill_details(order_id, last_detail)
                 if filled_qty <= 0:
                     filled_qty = int(qty)
                 break
-            if last_status in ("REJECTED", "CANCELLED"):
+            if last_status in self._DEAD:
                 filled_qty, fill_price_inr = self._resolve_fill_details(order_id, last_detail)
-                if filled_qty > 0 and fill_price_inr > 0:
+                if filled_qty > 0:
                     log.warning("[SAHI] Order %s %s with partial fill=%d @ %.2f", order_id, last_status, filled_qty, fill_price_inr)
                     break
                 reason = last_detail.get("rejection_reason") or "Unknown broker rejection"
-                raise RuntimeError(f"Sahi order {order_id} {last_status}: {reason}")
+                raise OrderNotPlaced(f"Sahi order {order_id} {last_status}: {reason}")
 
-        if last_status not in ("COMPLETED", "COMPLETE", "TRADED", "FILLED", "REJECTED", "CANCELLED"):
+        if not read_ok:
+            raise OrderStateUnknown(f"Order {order_id} placed but its status could not be read.", order_id=order_id)
+
+        if last_status not in self._FILLED + self._DEAD:
             # Order still Open / OpenPartial / PartialFilled after polling window: cancel remainder first.
             try:
                 self.api.cancel_order(order_id)
                 time.sleep(0.25)
             except Exception as cancel_exc:
                 log.warning("[SAHI] Cancel remainder failed for %s: %s", order_id, cancel_exc)
-            last_detail = self.api.get_order_detail(order_id)
-            filled_qty, fill_price_inr = self._resolve_fill_details(order_id, last_detail)
-            if filled_qty <= 0 or fill_price_inr <= 0:
-                raise RuntimeError(f"Sahi order {order_id} timed out ({last_status}) with 0 filled qty.")
+            try:
+                last_detail = self.api.get_order_detail(order_id)
+                filled_qty, fill_price_inr = self._resolve_fill_details(order_id, last_detail)
+            except Exception as exc:
+                raise OrderStateUnknown(f"Order {order_id} timed out and could not be re-read: {exc}", order_id=order_id) from exc
+            if filled_qty <= 0:
+                still_open = str(last_detail.get("status", "")).upper() not in self._DEAD
+                if still_open:
+                    raise OrderStateUnknown(f"Order {order_id} timed out, cancel unconfirmed, 0 filled so far.", order_id=order_id)
+                raise OrderNotPlaced(f"Sahi order {order_id} timed out ({last_status}) and was cancelled with 0 filled.")
 
         log.info(
             "[SAHI] MARKET %s %s:%s req=%d filled=%d -> oid=%s fill=%.2f",
             side, exchange_segment, symbol, qty, filled_qty, order_id, fill_price_inr,
         )
+        # fill_price_inr may be 0.0 if the broker returned no price: the engine must still protect the quantity.
         return MarketFillResult(order_id=order_id, fill_price_inr=fill_price_inr, filled_qty=filled_qty)
+
+    @staticmethod
+    def _is_rejected_before_placement(exc: Exception) -> bool:
+        """Errors that prove the order was not accepted (validation, auth, IP, bad request)."""
+        try:
+            from sahiapi.sahi import exceptions as sx
+        except Exception:
+            return isinstance(exc, ValueError)
+        return isinstance(
+            exc,
+            (ValueError, sx.SahiBadRequestException, sx.SahiAuthenticationException, sx.SahiAuthorisationException, sx.SahiRateLimitException),
+        )
 
     async def place_market_order(self, exchange_segment: str, symbol: str, side: str, qty: int, product: str) -> tuple[str, float]:
         res = await self.place_market_order_verified(exchange_segment, symbol, side, qty, product)

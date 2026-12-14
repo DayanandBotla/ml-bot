@@ -347,7 +347,9 @@ class BotRuntime:
         if not self.cfg.signal_underlying_mode:
             qty_override = compute_position_qty(float(closed_df["close"].iloc[-1]), self.cfg)
             self.push_event("INFO", f"Signal PASSED ({sig_side}): {decision.details} qty={qty_override}")
-            await self.engine.on_signal(sig_side, sig_prob, ts, qty_override=qty_override)
+            await self.engine.on_signal(
+                sig_side, sig_prob, ts, qty_override=qty_override, ref_price=float(closed_df["close"].iloc[-1])
+            )
             return
 
         opt_type = "CE" if sig_side == "LONG" else "PE"
@@ -403,6 +405,7 @@ class BotRuntime:
             be_trigger_override=self.cfg.option_breakeven_trigger_pct,
             trail_step_override=self.cfg.option_trail_step_pct,
             signal_direction=sig_side,
+            ref_price=opt_ltp if opt_ltp > 0 else None,
         )
         if opened and int(opt["instrument_id"]) > 0:
             self._active_option_id = int(opt["instrument_id"])

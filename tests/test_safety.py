@@ -82,3 +82,104 @@ def test_sl_limit_fallback_market_exits_when_limit_skipped():
         assert eng.stats.trade_log[-1]["reason"] == "SL_LIMIT_FALLBACK"
 
     asyncio.run(_run())
+
+
+# ---------------------------------------------------------------- C2: ambiguous entries
+def test_entry_timeout_adopts_order_found_in_book(monkeypatch):
+    cfg = _cfg()
+    adapter = SahiBrokerAdapter(cfg)
+
+    class FakeAPI:
+        def __init__(self):
+            self.book = [{"order_id": "OLD-1", "symbol": "OPT", "txn_type": "B", "qty": 65}]
+
+        def get_order_list(self):
+            return {"orders": list(self.book)}
+
+        def place_order(self, **kwargs):
+            # Request reached the broker, but the response was lost.
+            self.book.append({"order_id": "NEW-7", "symbol": "OPT", "txn_type": "B", "qty": 65})
+            raise TimeoutError("read timeout")
+
+        def get_order_detail(self, oid):
+            return {"order_id": oid, "status": "Completed", "filled_qty": 65, "average_price": 15000}
+
+        def get_trade_list_for_order(self, oid):
+            return {"trades": [{"qty": 65, "price": 15000}]}
+
+    monkeypatch.setattr("time.sleep", lambda _: None)
+    adapter.api = FakeAPI()
+    res = adapter._place_and_verify_market_sync("NFO", "OPT", "LONG", 65, "I")
+    assert res.order_id == "NEW-7"
+    assert res.filled_qty == 65 and res.fill_price_inr == 150.0
+
+
+def test_entry_timeout_with_no_order_in_book_is_not_placed(monkeypatch):
+    from bot.sahi_broker import OrderNotPlaced
+
+    adapter = SahiBrokerAdapter(_cfg())
+
+    class FakeAPI:
+        def get_order_list(self):
+            return {"orders": []}
+
+        def place_order(self, **kwargs):
+            raise ConnectionError("connection reset")
+
+    monkeypatch.setattr("time.sleep", lambda _: None)
+    adapter.api = FakeAPI()
+    with pytest.raises(OrderNotPlaced):
+        adapter._place_and_verify_market_sync("NFO", "OPT", "LONG", 65, "I")
+
+
+def test_poll_errors_after_placement_raise_unknown_not_failed(monkeypatch):
+    from bot.sahi_broker import OrderStateUnknown
+
+    adapter = SahiBrokerAdapter(_cfg())
+
+    class FakeAPI:
+        def get_order_list(self):
+            return {"orders": []}
+
+        def place_order(self, **kwargs):
+            return {"order_ids": ["ORD-1"]}
+
+        def get_order_detail(self, oid):
+            raise RuntimeError("429")
+
+    monkeypatch.setattr("time.sleep", lambda _: None)
+    adapter.api = FakeAPI()
+    with pytest.raises(OrderStateUnknown):
+        adapter._place_and_verify_market_sync("NFO", "OPT", "LONG", 65, "I")
+
+
+def test_engine_adopts_unknown_entry_and_places_stop():
+    from bot.sahi_broker import OrderStateUnknown
+
+    async def _run():
+        broker = FakeLiveBroker()
+        broker.entry_exception = OrderStateUnknown("lost", order_id="ORD-5")
+        broker.open_positions = [{"symbol": "NIFTY_TEST", "net_qty": 65, "average_price": 12000}]
+        eng = ExecutionEngine(_cfg(), broker)
+        assert await eng.on_signal("LONG", 0.9, T0) is True
+        assert eng.position is not None and eng.position.entry_price == 120.0
+        assert len(broker.sl_orders) == 1
+
+        broker2 = FakeLiveBroker()
+        broker2.entry_exception = OrderStateUnknown("lost")
+        eng2 = ExecutionEngine(_cfg(), broker2)
+        assert await eng2.on_signal("LONG", 0.9, T0) is False
+        assert eng2.state == BotState.KILL_SWITCH
+
+    asyncio.run(_run())
+
+
+def test_engine_protects_fill_with_missing_price():
+    async def _run():
+        broker = FakeLiveBroker(fill_price=0.0)
+        eng = ExecutionEngine(_cfg(), broker)
+        assert await eng.on_signal("LONG", 0.9, T0, ref_price=150.0) is True
+        assert eng.position.entry_price == 150.0
+        assert broker.sl_orders and broker.sl_orders[0]["trigger"] == 127.5
+
+    asyncio.run(_run())
