@@ -15,7 +15,7 @@ from sklearn.model_selection import TimeSeriesSplit
 
 from bot.config import BotConfig
 from bot.costs import OPTION_RATES, round_trip_costs, trade_costs_inr
-from bot.features import FEATURE_COLS, build_features
+from bot.features import FEATURE_COLS, build_features, select_feature_cols
 from bot.sahi_broker import from_paise, to_paise
 from bot.signal_filter import compute_position_qty, evaluate_signal_filters
 from bot.train_model import create_triple_barrier_labels, fit_calibrated_lgbm, purged_three_way
@@ -277,6 +277,7 @@ def simulate_on_scored_bars(
 
     pos: Optional[BacktestPosition] = None
     spot_exits = cfg.signal_underlying_mode and cfg.exit_mode == "SPOT"
+    sim_cols = select_feature_cols(df)
     guard = DailyGuardState(day=dates[0])
     trades: list[dict] = []
     skipped: dict[str, int] = {}
@@ -433,7 +434,7 @@ def simulate_on_scored_bars(
             continue
 
         feat_row = feat_df.iloc[j]
-        if not feat_row[FEATURE_COLS].isna().any():
+        if not feat_row[sim_cols].isna().any():
             bars_since_loss = (j - guard.last_loss_bar_idx) if guard.last_loss_bar_idx is not None else None
             decision = evaluate_signal_filters(
                 sig_side,
@@ -442,6 +443,7 @@ def simulate_on_scored_bars(
                 cfg,
                 bars_since_last_loss=bars_since_loss,
                 last_loss_side=guard.last_loss_side,
+                volume_valid="vol_zscore_20" in sim_cols,
             )
             if not decision.allowed:
                 skipped[decision.reason] = skipped.get(decision.reason, 0) + 1
@@ -502,8 +504,11 @@ def run_saved_model_backtest(
 ) -> BacktestReport:
     """Score historical OHLCV with saved artifacts, on the model's untouched holdout only (unless allow_in_sample)."""
     feat_df = build_features(df)
-    valid_mask = ~feat_df[FEATURE_COLS].isna().any(axis=1)
-    valid_X = feat_df.loc[valid_mask, FEATURE_COLS]
+    cols = select_feature_cols(df)
+    if Path(cfg.long_model_path).exists():
+        cols = list(joblib.load(cfg.long_model_path).get("feature_cols") or cols)
+    valid_mask = ~feat_df[cols].isna().any(axis=1)
+    valid_X = feat_df.loc[valid_mask, cols]
 
     long_probs = pd.Series(np.nan, index=df.index, dtype=float)
     short_probs = pd.Series(np.nan, index=df.index, dtype=float)
@@ -571,14 +576,15 @@ def run_walk_forward_backtest(
         else pd.Series(0.0, index=df.index)
     )
 
-    valid_idx = feat_df.dropna(subset=FEATURE_COLS).index.intersection(long_target.dropna().index)
+    cols = select_feature_cols(df)
+    valid_idx = feat_df.dropna(subset=cols).index.intersection(long_target.dropna().index)
     if cfg.allow_short:
         valid_idx = valid_idx.intersection(short_target.dropna().index)
 
     if len(valid_idx) < 400:
         raise ValueError(f"Not enough valid bars ({len(valid_idx)}) for walk-forward backtest (need 400+).")
 
-    X = feat_df.loc[valid_idx, FEATURE_COLS]
+    X = feat_df.loc[valid_idx, cols]
     y_long = long_target.loc[valid_idx].astype(int)
     y_short = short_target.loc[valid_idx].astype(int)
 
@@ -648,14 +654,15 @@ def run_chronological_split_backtest(
         raise ValueError(f"test_from ({test_from}) must be strictly after train_until ({train_until})")
 
     train_idx = feat_df.index[feat_df.index <= train_cut]
-    train_valid = train_idx.intersection(feat_df.dropna(subset=FEATURE_COLS).index).intersection(long_target.dropna().index)
+    cols = select_feature_cols(df)
+    train_valid = train_idx.intersection(feat_df.dropna(subset=cols).index).intersection(long_target.dropna().index)
     if cfg.allow_short:
         train_valid = train_valid.intersection(short_target.dropna().index)
 
     if len(train_valid) < 400:
         raise ValueError(f"Not enough training bars ({len(train_valid)}) up to {train_until}.")
 
-    X_tr_all = feat_df.loc[train_valid, FEATURE_COLS]
+    X_tr_all = feat_df.loc[train_valid, cols]
     y_l_all = long_target.loc[train_valid].astype(int)
     y_s_all = short_target.loc[train_valid].astype(int)
 
@@ -669,9 +676,9 @@ def run_chronological_split_backtest(
     m_long = _fit(y_l_all)
     m_short = _fit(y_s_all) if cfg.allow_short else None
 
-    valid_mask = ~feat_df[FEATURE_COLS].isna().any(axis=1)
+    valid_mask = ~feat_df[cols].isna().any(axis=1)
     oos_mask = valid_mask & (df.index >= test_start)
-    valid_X = feat_df.loc[valid_mask, FEATURE_COLS]
+    valid_X = feat_df.loc[valid_mask, cols]
 
     long_probs = pd.Series(np.nan, index=df.index, dtype=float)
     short_probs = pd.Series(np.nan, index=df.index, dtype=float)

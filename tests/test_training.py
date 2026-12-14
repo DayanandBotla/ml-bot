@@ -45,3 +45,27 @@ def test_training_keeps_untouched_holdout(tmp_path):
     assert bundle["holdout_start"] == rep["holdout_start"]
     assert pd.Timestamp(bundle["holdout_start"]) > pd.Timestamp("2026-01-25")
     assert "holdout" in rep and rep["holdout"]["val_bars"] > 0
+
+
+def test_index_data_without_volume_drops_volume_features(tmp_path):
+    from bot.features import VOLUME_FEATURES, select_feature_cols
+
+    df = _synthetic(10)
+    assert not set(VOLUME_FEATURES) & set(select_feature_cols(df))
+    df2 = df.copy()
+    df2["volume"] = 1000.0
+    assert set(VOLUME_FEATURES) <= set(select_feature_cols(df2))
+
+    cfg = BotConfig(sl_pct=0.002, target_pct=0.003, min_signal_prob=0.3)
+    rep = train_single_side(_synthetic(), cfg, "LONG", str(tmp_path / "m.joblib"), horizon_bars=12)
+    assert "vol_zscore_20" not in rep["feature_cols"]
+
+
+def test_volume_filter_ignored_when_volume_invalid():
+    from bot.signal_filter import evaluate_signal_filters
+
+    cfg = BotConfig(enable_volume_filter=True, min_vol_zscore=-0.5, enable_trend_filter=False,
+                    enable_spread_filter=False, enable_reentry_guard=False)
+    row = {"vol_zscore_20": -3.0, "ema_spread_atr": 0.5, "dist_ema21_atr": 0.5, "range_atr_ratio": 1.0, "body_ratio": 0.5}
+    assert evaluate_signal_filters("LONG", 0.6, row, cfg).allowed is False
+    assert evaluate_signal_filters("LONG", 0.6, row, cfg, volume_valid=False).allowed is True

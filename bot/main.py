@@ -20,7 +20,7 @@ from bot.auth import AuthMiddleware
 from bot.candle_aggregator import LiveCandleAggregator
 from bot.config import PROJECT_ROOT, BotConfig, now_ist
 from bot.execution_engine import BotState, ExecutionEngine
-from bot.features import FEATURE_COLS, build_features
+from bot.features import FEATURE_COLS, build_features, has_real_volume
 from bot.notifier import Notifier
 from bot.signal_filter import compute_position_qty, evaluate_signal_filters
 from bot.sahi_broker import (
@@ -70,6 +70,7 @@ class BotRuntime:
         self.last_bar_time: str = "-"
         self.score_history: deque[dict] = deque(maxlen=60)
         self.validation_report: dict = {}
+        self.feature_cols: list[str] = list(FEATURE_COLS)
         self.ws_clients: set[WebSocket] = set()
 
         self.aggregator = LiveCandleAggregator(timeframe_minutes=self.cfg.timeframe_minutes)
@@ -97,6 +98,7 @@ class BotRuntime:
         if Path(self.cfg.long_model_path).exists():
             bundle = joblib.load(self.cfg.long_model_path)
             self.long_model = bundle["model"]
+            self.feature_cols = list(bundle.get("feature_cols") or FEATURE_COLS)
             self.push_event("INFO", f"Loaded calibrated LONG model ({Path(self.cfg.long_model_path).name}).")
         else:
             self.push_event("WARN", "LONG model missing. Run `python -m bot.train_model --csv data/sample_5m.csv`.")
@@ -356,9 +358,12 @@ class BotRuntime:
 
     async def _score_closed_candle(self, closed_df: pd.DataFrame, ts: datetime) -> None:
         feat_df = build_features(closed_df)
-        latest = feat_df[FEATURE_COLS].iloc[[-1]]
+        latest = feat_df[self.feature_cols].iloc[[-1]]
         if latest.isna().any().any():
+            nan_cols = [c for c in self.feature_cols if pd.isna(latest[c].iloc[0])]
+            self.push_event("WARN", f"Bar {closed_df.index[-1]} skipped: NaN features {nan_cols}")
             return
+        full_row = feat_df[FEATURE_COLS].iloc[-1]
 
         self.last_bar_time = closed_df.index[-1].strftime("%H:%M")
 
@@ -401,12 +406,13 @@ class BotRuntime:
         decision = evaluate_signal_filters(
             sig_side,
             sig_prob,
-            latest.iloc[0],
+            full_row,
             self.cfg,
             bars_since_last_loss=bars_since_loss,
             last_loss_side=self.engine.stats.last_loss_side,
             spread_pct=None if self.cfg.signal_underlying_mode else self.last_spread_pct,
             tick_age_sec=tick_age,
+            volume_valid=has_real_volume(closed_df.tail(20)),
         )
         if not decision.allowed:
             self.push_event("INFO", f"Signal FILTERED ({sig_side}): {decision.reason} [{decision.details}]")

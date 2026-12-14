@@ -25,6 +25,24 @@ FEATURE_COLS: list[str] = [
 ]
 
 
+# H9: an index (NIFTY 50 spot) has no traded volume, so these are constant/meaningless on index data.
+VOLUME_FEATURES: list[str] = ["dist_vwap_atr", "vol_zscore_20"]
+
+
+def has_real_volume(df: pd.DataFrame, min_nonzero_frac: float = 0.5) -> bool:
+    """True when at least `min_nonzero_frac` of bars carry non-zero volume."""
+    if df is None or df.empty or "volume" not in df.columns:
+        return False
+    return float((df["volume"].fillna(0.0) > 0).mean()) >= min_nonzero_frac
+
+
+def select_feature_cols(df: pd.DataFrame) -> list[str]:
+    """Feature set for a dataset: drops volume-derived features when the data has no real volume (index)."""
+    if has_real_volume(df):
+        return list(FEATURE_COLS)
+    return [c for c in FEATURE_COLS if c not in VOLUME_FEATURES]
+
+
 def build_features(df: pd.DataFrame) -> pd.DataFrame:
     """
     Single shared feature engine used identically in offline training and live inference.

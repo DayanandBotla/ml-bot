@@ -23,6 +23,7 @@ def evaluate_signal_filters(
     last_loss_side: Optional[str] = None,
     spread_pct: Optional[float] = None,
     tick_age_sec: Optional[float] = None,
+    volume_valid: bool = True,
 ) -> FilterDecision:
     """
     Shared Phase 2 signal-quality, anti-FOMO, and no-trade filter gate.
@@ -53,7 +54,8 @@ def evaluate_signal_filters(
                 f"{details} bars_since_loss={bars_since_last_loss}/{cfg.min_bars_after_sl}",
             )
 
-    if cfg.enable_volume_filter and vol_z < cfg.min_vol_zscore:
+    # H9: on an index there is no traded volume; the z-score is constant, so the filter would be noise.
+    if cfg.enable_volume_filter and volume_valid and vol_z < cfg.min_vol_zscore:
         return FilterDecision(False, "Low-volume chop", details)
 
     if cfg.enable_trend_filter:

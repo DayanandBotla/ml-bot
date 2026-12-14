@@ -17,7 +17,7 @@ from sklearn.metrics import roc_auc_score
 from sklearn.model_selection import TimeSeriesSplit
 
 from bot.config import BotConfig
-from bot.features import FEATURE_COLS, build_features
+from bot.features import FEATURE_COLS, VOLUME_FEATURES, build_features, select_feature_cols
 
 
 def create_triple_barrier_labels(
@@ -196,8 +196,11 @@ def train_single_side(
         side=side,
     )
 
-    dataset = feat_df.dropna(subset=FEATURE_COLS + ["target"]).copy()
-    X = dataset[FEATURE_COLS]
+    feature_cols = select_feature_cols(raw)
+    if len(feature_cols) < len(FEATURE_COLS):
+        print(f"[{side}] Data has no real volume (index?) -> excluding volume features {VOLUME_FEATURES}.")
+    dataset = feat_df.dropna(subset=feature_cols + ["target"]).copy()
+    X = dataset[feature_cols]
     y = dataset["target"].astype(int)
 
     if len(dataset) < 400:
@@ -249,7 +252,7 @@ def train_single_side(
     joblib.dump(
         {
             "model": final_model,
-            "feature_cols": FEATURE_COLS,
+            "feature_cols": feature_cols,
             "side": side,
             "trained_at": datetime.now().isoformat(),
             "sl_pct": cfg.sl_pct,
@@ -270,6 +273,7 @@ def train_single_side(
         "breakeven_prob_pct": round(cfg.breakeven_prob() * 100.0, 1),
         "sl_pct": round(cfg.sl_pct * 100.0, 3),
         "target_pct": round(cfg.target_pct * 100.0, 3),
+        "feature_cols": feature_cols,
         "folds": folds_report,
         "holdout": holdout,
         "holdout_start": str(holdout_start_ts),
