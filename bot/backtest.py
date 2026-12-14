@@ -458,6 +458,9 @@ def simulate_on_scored_bars(
 
         entry_fill = round(_apply_slippage(opens[j + 1], sig_side, cfg.slippage_and_cost_pct), 2)
         trade_qty = compute_position_qty(entry_fill, cfg)
+        if trade_qty <= 0:
+            skipped["One lot exceeds risk cap"] = skipped.get("One lot exceeds risk cap", 0) + 1
+            continue
         if sig_side == "LONG":
             sl_px = _snap(entry_fill * (1.0 - cfg.sl_pct), cfg.tick_size_inr)
             tgt_px = _snap(entry_fill * (1.0 + cfg.target_pct), cfg.tick_size_inr)

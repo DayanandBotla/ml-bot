@@ -673,3 +673,37 @@ def test_m3_engine_lock_uses_cost_aware_price():
         assert (rec_sl - 100.0) * 65 > trade_costs_inr(eng.cfg, "LONG", 100.0, rec_sl, 65, "NFO", "NIFTY_TEST")
 
     asyncio.run(_run())
+
+
+# ---------------------------------------------------------------------------
+# M4: size from rupee risk
+# ---------------------------------------------------------------------------
+def test_m4_option_sizing_refuses_unknown_lot_and_over_cap():
+    from bot.signal_filter import option_qty_for_risk
+
+    cfg = _cfg(exit_mode="SPOT", sl_pct=0.002, enable_dynamic_sizing=True, max_risk_per_trade_inr=2000.0, qty=65)
+    assert option_qty_for_risk(cfg, 150.0, 0, 0, 24000.0)[0] == 0
+    # 0.5 * 24000 * 0.2% = 24/unit -> 1560/lot -> 1 lot under a 2000 cap
+    qty, risk, _ = option_qty_for_risk(cfg, 150.0, 65, 1755, 24000.0)
+    assert qty == 65 and abs(risk - 1560.0) < 1e-6
+    cfg.max_risk_per_trade_inr = 1000.0
+    qty, _, reason = option_qty_for_risk(cfg, 150.0, 65, 1755, 24000.0)
+    assert qty == 0 and "MAX_RISK_PER_TRADE_INR" in reason
+    # fixed qty mode still never guesses a lot
+    cfg.enable_dynamic_sizing = False
+    assert option_qty_for_risk(cfg, 150.0, 75, 0, 24000.0)[0] == 75
+
+
+def test_m4_premium_mode_uses_option_stop():
+    from bot.signal_filter import option_qty_for_risk
+
+    cfg = _cfg(exit_mode="PREMIUM", option_sl_pct=0.15, enable_dynamic_sizing=True, max_risk_per_trade_inr=3000.0)
+    qty, risk, _ = option_qty_for_risk(cfg, 100.0, 65, 0, 24000.0)
+    assert qty == 195 and abs(risk - 15.0 * 195) < 1e-6
+
+
+def test_m4_dynamic_sizing_does_not_force_a_lot():
+    from bot.signal_filter import compute_position_qty
+
+    cfg = _cfg(enable_dynamic_sizing=True, sl_pct=0.01, lot_size=65, max_risk_per_trade_inr=100.0)
+    assert compute_position_qty(1000.0, cfg) == 0

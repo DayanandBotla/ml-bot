@@ -23,7 +23,7 @@ from bot.execution_engine import BotState, ExecutionEngine
 from bot.features import FEATURE_COLS, build_features, has_real_volume
 from bot.model_guard import validate_bundle
 from bot.notifier import Notifier
-from bot.signal_filter import compute_position_qty, evaluate_signal_filters
+from bot.signal_filter import compute_position_qty, evaluate_signal_filters, option_qty_for_risk
 from bot.signal_journal import SignalJournal, features_json, new_record
 from bot.sahi_broker import (
     PaperBrokerAdapter,
@@ -535,6 +535,10 @@ class BotRuntime:
         if not self.cfg.signal_underlying_mode:
             qty_override = compute_position_qty(float(closed_df["close"].iloc[-1]), self.cfg)
             jr["qty"] = qty_override
+            if qty_override <= 0:
+                self._jr_set(jr, "SKIPPED", "sizing: one lot exceeds MAX_RISK_PER_TRADE_INR")
+                self.push_event("WARN", f"Signal SKIPPED ({sig_side}): one lot exceeds MAX_RISK_PER_TRADE_INR")
+                return
             self.push_event("INFO", f"Signal PASSED ({sig_side}): {decision.details} qty={qty_override}")
             opened = await self.engine.on_signal(
                 sig_side, sig_prob, ts, qty_override=qty_override, ref_price=float(closed_df["close"].iloc[-1])
@@ -570,25 +574,26 @@ class BotRuntime:
             )
             return
 
-        lot = int(opt.get("lot_size") or 65)
+        lot = int(opt.get("lot_size") or 0)
         frz = int(opt.get("freeze_quantity") or 0)
         opt_ltp = float(opt.get("ltp_inr") or 0.0)
-        if self.cfg.enable_dynamic_sizing and opt_ltp > 0:
-            stop_dist = max(float(opt.get("tick_size_inr") or 0.05), opt_ltp * self.cfg.option_sl_pct)
-            lots = max(1, int(self.cfg.max_risk_per_trade_inr // (stop_dist * lot)))
-            qty_override = lots * lot
-        else:
-            qty_override = max(lot, (self.cfg.qty // lot) * lot)
-        if frz > 0 and qty_override > frz:
-            qty_override = max(lot, (frz // lot) * lot)
-
+        spot_now = self._last_spot if self._last_spot > 0 else float(closed_df["close"].iloc[-1])
+        qty_override, risk_inr, size_reason = option_qty_for_risk(
+            self.cfg, opt_ltp, lot, frz, spot_now, float(opt.get("delta") or 0.5)
+        )
         jr["qty"] = qty_override
+        if qty_override <= 0:
+            # M4: never guess a lot size or force a lot that breaks the risk cap
+            self._jr_set(jr, "SKIPPED", f"sizing: {size_reason}")
+            self.push_event("WARN", f"Signal SKIPPED ({sig_side}->{opt.get('symbol')}): {size_reason}")
+            return
+
         if isinstance(self.engine.broker, PaperBrokerAdapter) and opt_ltp > 0:
             self.engine.broker.update_ltp(opt["symbol"], opt_ltp)
 
         self.push_event(
             "INFO",
-            f"Signal PASSED ({sig_side} -> {opt['symbol']} @ {opt_ltp:.2f}): {decision.details} qty={qty_override}",
+            f"Signal PASSED ({sig_side} -> {opt['symbol']} @ {opt_ltp:.2f}): {decision.details} qty={qty_override} risk~Rs{risk_inr:.0f}",
         )
         opened = await self.engine.on_signal(
             side="LONG",

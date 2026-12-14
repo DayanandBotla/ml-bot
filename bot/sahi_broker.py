@@ -930,7 +930,7 @@ class SahiBrokerAdapter(BrokerAdapter):
             "instrument_id": inst_id,
             "symbol": meta["symbol"],
             "exchange_segment": meta["segment"],
-            "lot_size": int(meta.get("lot_size") or 65),
+            "lot_size": int(meta.get("lot_size") or 0),  # M4: no guessed fallback; caller refuses 0
             "tick_size_inr": float(meta.get("tick_size") or "0.05"),
             "freeze_quantity": int(meta.get("freeze_quantity") or 0),
             "strike_inr": from_paise(row["strike"]),
