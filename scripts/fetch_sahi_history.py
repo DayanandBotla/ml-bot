@@ -16,7 +16,7 @@ IST = ZoneInfo("Asia/Kolkata")
 def fetch_history_to_csv(
     symbol: str,
     segment: str,
-    days: int = 35,
+    days: int = 365,
     size: str = "5m",
     out_csv: str | None = None,
 ) -> Path:
@@ -70,7 +70,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Download historical OHLCV candles from Sahi API to CSV.")
     parser.add_argument("--symbol", default=cfg.symbol, help="Instrument symbol (e.g. RELIANCE or NIFTY29DEC26C24500)")
     parser.add_argument("--segment", default=cfg.exchange_segment, help="Exchange segment (NSE, NFO, BFO, etc.)")
-    parser.add_argument("--days", type=int, default=35, help="Lookback calendar days (default: 35)")
+    parser.add_argument("--days", type=int, default=365, help="Lookback calendar days (default: 365; 35 days is far too few to validate a model)")
     parser.add_argument("--size", default=f"{cfg.timeframe_minutes}m", help="Candle size: 1m, 3m, 5m, 15m, 30m, 1h, 1d")
     parser.add_argument("--out", default=None, help="Output CSV path")
     args = parser.parse_args()

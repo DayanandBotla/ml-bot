@@ -2,14 +2,18 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 from datetime import datetime
 from pathlib import Path
+from typing import Optional
+
+import os
 
 import joblib
 import numpy as np
 import pandas as pd
 from sklearn.calibration import CalibratedClassifierCV
-from sklearn.metrics import precision_score, roc_auc_score
+from sklearn.metrics import roc_auc_score
 from sklearn.model_selection import TimeSeriesSplit
 
 from bot.config import BotConfig
@@ -78,11 +82,22 @@ def create_triple_barrier_labels(
 def fit_calibrated_lgbm(
     X_train: pd.DataFrame,
     y_train: pd.Series,
-    X_cal: pd.DataFrame,
-    y_cal: pd.Series,
+    X_es: pd.DataFrame,
+    y_es: pd.Series,
+    X_cal: Optional[pd.DataFrame] = None,
+    y_cal: Optional[pd.Series] = None,
 ):
-    """Train regularized LightGBM and apply Platt (sigmoid) probability calibration."""
+    """
+    Train regularized LightGBM, early-stopped on (X_es, y_es), then Platt-calibrate on a SEPARATE slice
+    (X_cal, y_cal) (H3: early stopping and calibration used to share one slice, which overfits the calibration).
+    For backwards compatibility, omitting X_cal splits the early-stopping slice in half chronologically.
+    """
     import lightgbm as lgb
+
+    if X_cal is None or y_cal is None:
+        half = len(X_es) // 2
+        X_es, X_cal = X_es.iloc[:half], X_es.iloc[half:]
+        y_es, y_cal = y_es.iloc[:half], y_es.iloc[half:]
 
     base_params = dict(
         objective="binary",
@@ -105,7 +120,7 @@ def fit_calibrated_lgbm(
     raw_model.fit(
         X_train,
         y_train,
-        eval_set=[(X_cal, y_cal)],
+        eval_set=[(X_es, y_es)],
         callbacks=[lgb.early_stopping(40, verbose=False)],
     )
 
@@ -116,6 +131,52 @@ def fit_calibrated_lgbm(
         calibrated = CalibratedClassifierCV(raw_model, method="sigmoid", cv="prefit")
     calibrated.fit(X_cal, y_cal)
     return calibrated
+
+
+def purged_three_way(idx: np.ndarray, purge: int, es_frac: float = 0.15, cal_frac: float = 0.15):
+    """Chronological train / early-stop / calibration split with `purge` bars dropped between slices."""
+    n = len(idx)
+    cal_start = int(n * (1.0 - cal_frac))
+    es_start = int(n * (1.0 - cal_frac - es_frac))
+    tr = idx[: max(1, es_start - purge)]
+    es = idx[es_start : max(es_start + 1, cal_start - purge)]
+    cal = idx[cal_start:]
+    return tr, es, cal
+
+
+def wilson_interval(wins: int, n: int, z: float = 1.96) -> tuple[Optional[float], Optional[float]]:
+    if n <= 0:
+        return None, None
+    p = wins / n
+    denom = 1.0 + z * z / n
+    centre = (p + z * z / (2 * n)) / denom
+    half = z * math.sqrt(p * (1 - p) / n + z * z / (4 * n * n)) / denom
+    return round(centre - half, 4), round(centre + half, 4)
+
+
+def _ev_per_trade_pct(wins: int, trades: int, cfg: BotConfig) -> Optional[float]:
+    """Expected value per trade (label payoff, % of entry) after EV_COST_PCT."""
+    if trades <= 0:
+        return None
+    p = wins / trades
+    return round((p * cfg.target_pct - (1 - p) * cfg.sl_pct - cfg.ev_cost_pct) * 100.0, 4)
+
+
+def _score_slice(name: str, probs: np.ndarray, y_val: pd.Series, thr: float, cfg: BotConfig) -> dict:
+    preds = (probs >= thr).astype(int)
+    trades = int(preds.sum())
+    wins = int(((preds == 1) & (y_val.to_numpy() == 1)).sum())
+    auc = float(roc_auc_score(y_val, probs)) if y_val.nunique() > 1 else None
+    lo, hi = wilson_interval(wins, trades)
+    return {
+        "slice": name,
+        "val_bars": int(len(y_val)),
+        "auc": round(auc, 4) if auc is not None else None,
+        "trades_at_threshold": trades,
+        "win_rate_at_threshold_pct": round(wins / trades * 100.0, 2) if trades else None,
+        "win_rate_ci95_pct": [round(lo * 100, 1), round(hi * 100, 1)] if lo is not None else None,
+        "ev_per_trade_pct": _ev_per_trade_pct(wins, trades, cfg),
+    }
 
 
 def train_single_side(
@@ -142,48 +203,47 @@ def train_single_side(
     if len(dataset) < 400:
         raise ValueError(f"Not enough historical rows ({len(dataset)}). Provide at least 400+ closed bars.")
 
-    tscv = TimeSeriesSplit(n_splits=5, gap=25)
+    # H3: the final HOLDOUT_FRAC of the data (by date) is never used for fitting, early stopping or calibration.
+    holdout_frac = float(os.getenv("HOLDOUT_FRAC", "0.20"))
+    holdout_start_pos = int(len(X) * (1.0 - holdout_frac))
+    holdout_start_ts = X.index[holdout_start_pos]
+    X_dev, y_dev = X.iloc[: max(1, holdout_start_pos - horizon_bars)], y.iloc[: max(1, holdout_start_pos - horizon_bars)]
+    X_hold, y_hold = X.iloc[holdout_start_pos:], y.iloc[holdout_start_pos:]
+    thr = cfg.entry_threshold()
+
+    tscv = TimeSeriesSplit(n_splits=5, gap=max(25, horizon_bars + 1))
     folds_report = []
 
-    print(f"\n=== Purged Walk-Forward Audit [{side}] | Samples: {len(dataset)} | Base WinRate: {y.mean():.2%} ===")
-    for fold, (train_idx, val_idx) in enumerate(tscv.split(X), start=1):
-        cal_split = int(len(train_idx) * 0.8)
-        tr_end = max(1, cal_split - horizon_bars)
-        tr_i, cal_i = train_idx[:tr_end], train_idx[cal_split:]
-
-        calibrated = fit_calibrated_lgbm(X.iloc[tr_i], y.iloc[tr_i], X.iloc[cal_i], y.iloc[cal_i])
-
-        probs = calibrated.predict_proba(X.iloc[val_idx])[:, 1]
-        y_val = y.iloc[val_idx]
-        preds = (probs >= cfg.entry_threshold()).astype(int)
-        trades = int(preds.sum())
-        win_rate = float(precision_score(y_val, preds, zero_division=0)) if trades > 0 else None
-        auc = float(roc_auc_score(y_val, probs)) if y_val.nunique() > 1 else None
-
-        preds_70 = (probs >= 0.70).astype(int)
-        trades_70 = int(preds_70.sum())
-        wr_70 = float(precision_score(y_val, preds_70, zero_division=0)) if trades_70 > 0 else None
-
-        folds_report.append(
-            {
-                "fold": fold,
-                "val_bars": int(len(val_idx)),
-                "auc": round(auc, 4) if auc is not None else None,
-                "trades_at_threshold": trades,
-                "win_rate_at_threshold_pct": round(win_rate * 100.0, 2) if win_rate is not None else None,
-                "trades_at_70": trades_70,
-                "win_rate_at_70_pct": round(wr_70 * 100.0, 2) if wr_70 is not None else None,
-            }
+    print(
+        f"\n=== Purged Walk-Forward Audit [{side}] | Dev samples: {len(X_dev)} | Holdout: {len(X_hold)} "
+        f"from {holdout_start_ts} | Base WinRate: {y.mean():.2%} | Threshold {thr:.1%} (break-even {cfg.breakeven_prob():.1%}) ==="
+    )
+    for fold, (train_idx, val_idx) in enumerate(tscv.split(X_dev), start=1):
+        tr_i, es_i, cal_i = purged_three_way(train_idx, purge=horizon_bars)
+        calibrated = fit_calibrated_lgbm(
+            X_dev.iloc[tr_i], y_dev.iloc[tr_i], X_dev.iloc[es_i], y_dev.iloc[es_i], X_dev.iloc[cal_i], y_dev.iloc[cal_i]
         )
-        wr_str = f"{win_rate:.2%}" if win_rate is not None else "N/A (0 trades)"
+        probs = calibrated.predict_proba(X_dev.iloc[val_idx])[:, 1]
+        y_val = y_dev.iloc[val_idx]
+        folds_report.append(_score_slice(f"fold_{fold}", probs, y_val, thr, cfg))
+        r = folds_report[-1]
         print(
-            f"  Fold {fold} | ValBars={len(val_idx):4d} | AUC={auc or 0:.3f} | "
-            f"Trades(>={cfg.entry_threshold():.0%})={trades:3d} | OOS WinRate={wr_str}"
+            f"  Fold {fold} | ValBars={len(val_idx):4d} | AUC={r['auc'] or 0:.3f} | Trades={r['trades_at_threshold']:3d} | "
+            f"WinRate={r['win_rate_at_threshold_pct']} CI95={r['win_rate_ci95_pct']} | EV/trade={r['ev_per_trade_pct']}%"
         )
 
-    split_pt = int(len(X) * 0.85)
-    final_tr_end = max(1, split_pt - horizon_bars)
-    final_model = fit_calibrated_lgbm(X.iloc[:final_tr_end], y.iloc[:final_tr_end], X.iloc[split_pt:], y.iloc[split_pt:])
+    tr_i, es_i, cal_i = purged_three_way(np.arange(len(X_dev)), purge=horizon_bars)
+    final_model = fit_calibrated_lgbm(
+        X_dev.iloc[tr_i], y_dev.iloc[tr_i], X_dev.iloc[es_i], y_dev.iloc[es_i], X_dev.iloc[cal_i], y_dev.iloc[cal_i]
+    )
+    holdout = _score_slice("holdout", final_model.predict_proba(X_hold)[:, 1], y_hold, thr, cfg) if len(X_hold) else {}
+    if holdout:
+        print(
+            f"  HOLDOUT (untouched) | Bars={len(X_hold)} | AUC={holdout['auc']} | Trades={holdout['trades_at_threshold']} | "
+            f"WinRate={holdout['win_rate_at_threshold_pct']} CI95={holdout['win_rate_ci95_pct']} | EV/trade={holdout['ev_per_trade_pct']}%"
+        )
+        if holdout["trades_at_threshold"] < 100:
+            print("  WARNING: fewer than 100 holdout trades -> the sample is too small to conclude anything.")
 
     Path(out_model_path).parent.mkdir(parents=True, exist_ok=True)
     joblib.dump(
@@ -195,6 +255,8 @@ def train_single_side(
             "sl_pct": cfg.sl_pct,
             "target_pct": cfg.target_pct,
             "threshold": cfg.min_signal_prob,
+            "horizon_bars": horizon_bars,
+            "holdout_start": str(holdout_start_ts),
         },
         out_model_path,
     )
@@ -209,6 +271,8 @@ def train_single_side(
         "sl_pct": round(cfg.sl_pct * 100.0, 3),
         "target_pct": round(cfg.target_pct * 100.0, 3),
         "folds": folds_report,
+        "holdout": holdout,
+        "holdout_start": str(holdout_start_ts),
     }
 
 

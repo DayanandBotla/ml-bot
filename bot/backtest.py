@@ -18,7 +18,7 @@ from bot.costs import OPTION_RATES, round_trip_costs, trade_costs_inr
 from bot.features import FEATURE_COLS, build_features
 from bot.sahi_broker import from_paise, to_paise
 from bot.signal_filter import compute_position_qty, evaluate_signal_filters
-from bot.train_model import create_triple_barrier_labels, fit_calibrated_lgbm
+from bot.train_model import create_triple_barrier_labels, fit_calibrated_lgbm, purged_three_way
 
 
 @dataclass
@@ -498,8 +498,9 @@ def run_saved_model_backtest(
     *,
     oos_tail: Optional[float] = None,
     source_csv: str = "",
+    allow_in_sample: bool = False,
 ) -> BacktestReport:
-    """Score historical OHLCV with saved artifacts (`lgbm_long.joblib` / `lgbm_short.joblib`)."""
+    """Score historical OHLCV with saved artifacts, on the model's untouched holdout only (unless allow_in_sample)."""
     feat_df = build_features(df)
     valid_mask = ~feat_df[FEATURE_COLS].isna().any(axis=1)
     valid_X = feat_df.loc[valid_mask, FEATURE_COLS]
@@ -507,8 +508,11 @@ def run_saved_model_backtest(
     long_probs = pd.Series(np.nan, index=df.index, dtype=float)
     short_probs = pd.Series(np.nan, index=df.index, dtype=float)
 
+    holdout_start = None
     if Path(cfg.long_model_path).exists() and not valid_X.empty:
-        long_model = joblib.load(cfg.long_model_path)["model"]
+        long_bundle = joblib.load(cfg.long_model_path)
+        long_model = long_bundle["model"]
+        holdout_start = long_bundle.get("holdout_start")
         long_probs.loc[valid_X.index] = long_model.predict_proba(valid_X)[:, 1]
 
     if cfg.allow_short and Path(cfg.short_model_path).exists() and not valid_X.empty:
@@ -516,6 +520,14 @@ def run_saved_model_backtest(
         short_probs.loc[valid_X.index] = short_model.predict_proba(valid_X)[:, 1]
 
     eval_mask = valid_mask.copy()
+    if not allow_in_sample:
+        # H3: a saved model may only be judged on data it never saw (its untouched holdout).
+        if not holdout_start:
+            raise ValueError(
+                "Saved model has no holdout_start (trained by an older version): retrain, or pass --allow-in-sample "
+                "and treat the result as IN-SAMPLE."
+            )
+        eval_mask = eval_mask & pd.Series(df.index >= pd.Timestamp(holdout_start), index=df.index)
     if oos_tail is not None and 0.0 < oos_tail < 1.0:
         cutoff = int(len(df) * (1.0 - oos_tail))
         tail_mask = pd.Series(False, index=df.index)
@@ -528,7 +540,7 @@ def run_saved_model_backtest(
         short_probs,
         cfg,
         eval_mask=eval_mask,
-        mode=f"saved_model_oos_{int(oos_tail * 100)}pct" if oos_tail else "saved_model",
+        mode=("IN_SAMPLE_saved_model" if allow_in_sample else "saved_model_holdout") + (f"_tail{int(oos_tail * 100)}pct" if oos_tail else ""),
         source_csv=source_csv,
     )
 
@@ -576,16 +588,18 @@ def run_walk_forward_backtest(
     eval_mask = pd.Series(False, index=df.index)
 
     for train_i, val_i in tscv.split(X):
-        cal_split = int(len(train_i) * 0.8)
-        tr_end = max(1, cal_split - horizon_bars)
-        tr_i, cal_i = train_i[:tr_end], train_i[cal_split:]
+        tr_i, es_i, cal_i = purged_three_way(train_i, purge=horizon_bars)
 
-        m_long = fit_calibrated_lgbm(X.iloc[tr_i], y_long.iloc[tr_i], X.iloc[cal_i], y_long.iloc[cal_i])
+        m_long = fit_calibrated_lgbm(
+            X.iloc[tr_i], y_long.iloc[tr_i], X.iloc[es_i], y_long.iloc[es_i], X.iloc[cal_i], y_long.iloc[cal_i]
+        )
         val_dates = X.index[val_i]
         oos_long.loc[val_dates] = m_long.predict_proba(X.iloc[val_i])[:, 1]
 
         if cfg.allow_short:
-            m_short = fit_calibrated_lgbm(X.iloc[tr_i], y_short.iloc[tr_i], X.iloc[cal_i], y_short.iloc[cal_i])
+            m_short = fit_calibrated_lgbm(
+                X.iloc[tr_i], y_short.iloc[tr_i], X.iloc[es_i], y_short.iloc[es_i], X.iloc[cal_i], y_short.iloc[cal_i]
+            )
             oos_short.loc[val_dates] = m_short.predict_proba(X.iloc[val_i])[:, 1]
 
         eval_mask.loc[val_dates] = True
@@ -645,15 +659,15 @@ def run_chronological_split_backtest(
     y_l_all = long_target.loc[train_valid].astype(int)
     y_s_all = short_target.loc[train_valid].astype(int)
 
-    split_pt = int(len(X_tr_all) * 0.85)
-    tr_end = max(1, split_pt - horizon_bars)
+    tr_i, es_i, cal_i = purged_three_way(np.arange(len(X_tr_all)), purge=horizon_bars)
 
-    m_long = fit_calibrated_lgbm(X_tr_all.iloc[:tr_end], y_l_all.iloc[:tr_end], X_tr_all.iloc[split_pt:], y_l_all.iloc[split_pt:])
-    m_short = (
-        fit_calibrated_lgbm(X_tr_all.iloc[:tr_end], y_s_all.iloc[:tr_end], X_tr_all.iloc[split_pt:], y_s_all.iloc[split_pt:])
-        if cfg.allow_short
-        else None
-    )
+    def _fit(y_all):
+        return fit_calibrated_lgbm(
+            X_tr_all.iloc[tr_i], y_all.iloc[tr_i], X_tr_all.iloc[es_i], y_all.iloc[es_i], X_tr_all.iloc[cal_i], y_all.iloc[cal_i]
+        )
+
+    m_long = _fit(y_l_all)
+    m_short = _fit(y_s_all) if cfg.allow_short else None
 
     valid_mask = ~feat_df[FEATURE_COLS].isna().any(axis=1)
     oos_mask = valid_mask & (df.index >= test_start)
@@ -827,6 +841,7 @@ def main() -> None:
     parser.add_argument("--test-from", default=None, help="Out-of-sample test start timestamp/date for chronological-split")
     parser.add_argument("--spot-to-option", action="store_true", help="Also output ATM CE/PE option PnL simulation")
     parser.add_argument("--oos-tail", type=float, default=None, help="Evaluate only the final fraction of bars (e.g. 0.15)")
+    parser.add_argument("--allow-in-sample", action="store_true", help="Score a saved model on data it was fitted on (IN-SAMPLE, misleading)")
     parser.add_argument("--threshold", type=float, default=None, help="Override MIN_SIGNAL_PROB (e.g. 0.70)")
     parser.add_argument("--allow-short", action="store_true", help="Enable SHORT signals during backtest")
     parser.add_argument("--qty", type=int, default=None, help="Override trade quantity")
@@ -895,7 +910,9 @@ def main() -> None:
             source_csv=str(args.csv),
         )
     else:
-        report = run_saved_model_backtest(df, cfg, oos_tail=args.oos_tail, source_csv=str(args.csv))
+        report = run_saved_model_backtest(
+            df, cfg, oos_tail=args.oos_tail, source_csv=str(args.csv), allow_in_sample=args.allow_in_sample
+        )
 
     print_backtest_report(report)
 
