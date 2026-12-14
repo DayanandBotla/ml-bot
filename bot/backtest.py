@@ -360,7 +360,7 @@ def simulate_on_scored_bars(
                 if pos.side == "LONG":
                     if lows[j] <= pos.sl_price:
                         sl_fill = min(pos.sl_price, opens[j])
-                        _close_pos(sl_fill, cur_ts, j, "SL_HIT", apply_exit_slip=False)
+                        _close_pos(sl_fill, cur_ts, j, "SL_HIT", apply_exit_slip=True)
                     elif highs[j] >= pos.target_price:
                         tp_fill = max(pos.target_price, opens[j])
                         _close_pos(tp_fill, cur_ts, j, "TARGET_HIT", apply_exit_slip=True)
@@ -382,7 +382,7 @@ def simulate_on_scored_bars(
                 else:
                     if highs[j] >= pos.sl_price:
                         sl_fill = max(pos.sl_price, opens[j])
-                        _close_pos(sl_fill, cur_ts, j, "SL_HIT", apply_exit_slip=False)
+                        _close_pos(sl_fill, cur_ts, j, "SL_HIT", apply_exit_slip=True)
                     elif lows[j] <= pos.target_price:
                         tp_fill = min(pos.target_price, opens[j])
                         _close_pos(tp_fill, cur_ts, j, "TARGET_HIT", apply_exit_slip=True)
