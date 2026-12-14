@@ -14,7 +14,7 @@ pip install -r requirements.txt
 
 if (-not (Test-Path ".env")) {
     Copy-Item ".env.example" ".env"
-    Write-Host "Created .env from .env.example (default BOT_MODE=SIMULATOR)." -ForegroundColor Yellow
+    Write-Host "Created .env from .env.example (BOT_MODE=PAPER; this script runs SIMULATOR for the local demo)." -ForegroundColor Yellow
 }
 
 if (-not (Test-Path "data\sample_5m.csv")) {
