@@ -33,7 +33,7 @@ log = logging.getLogger("main")
 
 
 class UpdateConfigRequest(BaseModel):
-    min_signal_prob: Optional[float] = Field(None, ge=0.50, le=0.98)
+    min_signal_prob: Optional[float] = Field(None, ge=0.25, le=0.98)
     sl_pct: Optional[float] = Field(None, ge=0.001, le=0.10)
     target_pct: Optional[float] = Field(None, ge=0.001, le=0.20)
     breakeven_trigger_pct: Optional[float] = Field(None, ge=0.0005, le=0.10)
