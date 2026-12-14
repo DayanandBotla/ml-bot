@@ -335,3 +335,33 @@ def test_sl_status_polling_is_throttled_beyond_stop():
         assert eng.position is not None  # still waiting on the broker SL-LMT
 
     asyncio.run(_run())
+
+
+# ---------------------------------------------------------------- H12: REST token expiry
+def test_rest_401_triggers_single_relogin_and_retry(monkeypatch):
+    from sahiapi.sahi.exceptions import SahiAuthenticationException
+
+    adapter = SahiBrokerAdapter(_cfg())
+
+    class ExpiredAPI:
+        def get_positions(self):
+            raise SahiAuthenticationException("token expired", status=401)
+
+    class FreshAPI:
+        def get_positions(self):
+            return {"positions": [{"symbol": "X", "net_qty": 65}]}
+
+    adapter.api = ExpiredAPI()
+    minted = []
+    monkeypatch.setattr(adapter, "_mint_client", lambda: minted.append(1) or FreshAPI())
+    rows = adapter._get_open_positions_sync()
+    assert rows == [{"symbol": "X", "net_qty": 65}]
+    assert minted == [1]
+
+
+def test_token_staleness_follows_six_am_expiry():
+    adapter = SahiBrokerAdapter(_cfg())
+    adapter._last_login = datetime(2026, 12, 14, 9, 0)
+    assert adapter.token_is_stale(datetime(2026, 12, 14, 14, 0)) is False
+    assert adapter.token_is_stale(datetime(2026, 12, 15, 5, 59)) is False
+    assert adapter.token_is_stale(datetime(2026, 12, 15, 8, 50)) is True

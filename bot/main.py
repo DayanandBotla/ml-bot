@@ -82,6 +82,7 @@ class BotRuntime:
         self._last_broadcast_mono: float = 0.0
         self._watchdog_task: Optional[asyncio.Task] = None
         self._active_option_id: int = 0
+        self._next_relogin_mono: float = 0.0
         self.notifier = Notifier(prefix=f"ML-BOT {self.cfg.mode}")
 
     def push_event(self, level: str, message: str) -> None:
@@ -249,6 +250,21 @@ class BotRuntime:
                         log.exception("Scoring failed")
                         self.push_event("ERROR", f"Signal scoring failed for bar {flushed_df.index[-1]}: {exc!r}")
                     await self.broadcast_state(force=True)
+
+                # H12: Sahi tokens expire at 06:00 IST; refresh before the session instead of failing on the first order
+                if (
+                    self.sahi_adapter is not None
+                    and self.sahi_adapter.api is not None
+                    and dt_time(8, 45) <= ist_now.time() <= dt_time(15, 30)
+                    and self.sahi_adapter.token_is_stale(ist_now)
+                    and time.monotonic() >= self._next_relogin_mono
+                ):
+                    self._next_relogin_mono = time.monotonic() + 60.0
+                    try:
+                        await asyncio.to_thread(self.sahi_adapter.relogin)
+                        self.push_event("INFO", "Pre-market Sahi token refresh OK.")
+                    except Exception as exc:
+                        self.push_event("ERROR", f"Pre-market Sahi token refresh failed: {exc}")
 
                 # H13: a KILL_SWITCH that still holds a position keeps trying to flatten
                 if self.engine.state == BotState.KILL_SWITCH and self.engine.position is not None:
