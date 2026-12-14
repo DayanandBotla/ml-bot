@@ -69,3 +69,77 @@ def test_volume_filter_ignored_when_volume_invalid():
     row = {"vol_zscore_20": -3.0, "ema_spread_atr": 0.5, "dist_ema21_atr": 0.5, "range_atr_ratio": 1.0, "body_ratio": 0.5}
     assert evaluate_signal_filters("LONG", 0.6, row, cfg).allowed is False
     assert evaluate_signal_filters("LONG", 0.6, row, cfg, volume_valid=False).allowed is True
+
+
+def _bundle(**meta_kw):
+    meta = {"synthetic": False, "instrument": "NIFTY 50", "trading_days": 250, "source_csv": "x.csv"}
+    meta.update(meta_kw)
+    return {"model": object(), "sl_pct": 0.002, "target_pct": 0.003, "horizon_bars": 12, "meta": meta}
+
+
+def _guard_cfg(mode="PAPER"):
+    return BotConfig(mode=mode, signal_underlying_mode=True, signal_symbol="NIFTY 50", sl_pct=0.002,
+                     target_pct=0.003, label_horizon_bars=12, min_training_days=120)
+
+
+def test_model_guard_blocks_synthetic_wrong_instrument_and_label_mismatch():
+    from bot.model_guard import validate_bundle
+
+    assert validate_bundle(_bundle(), _guard_cfg())[0] == []
+    assert any("SYNTHETIC" in m for m in validate_bundle(_bundle(synthetic=True), _guard_cfg())[0])
+    assert any("signals on" in m for m in validate_bundle(_bundle(instrument="BANKNIFTY"), _guard_cfg())[0])
+    b = _bundle()
+    b["sl_pct"] = 0.004
+    assert any("sl_pct" in m for m in validate_bundle(b, _guard_cfg())[0])
+    legacy = {"model": object()}
+    assert validate_bundle(legacy, _guard_cfg())[0]
+    # SIMULATOR only warns
+    blocking, warnings = validate_bundle(_bundle(synthetic=True), _guard_cfg("SIMULATOR"))
+    assert blocking == [] and warnings
+
+
+def test_model_guard_short_history_blocks_live_warns_paper():
+    from bot.model_guard import validate_bundle
+
+    short = _bundle(trading_days=35)
+    assert validate_bundle(short, _guard_cfg("PAPER"))[0] == []
+    assert validate_bundle(short, _guard_cfg("PAPER"))[1]
+    assert validate_bundle(short, _guard_cfg("LIVE"))[0]
+
+
+def test_engine_refuses_arm_and_entries_when_model_blocked():
+    import asyncio
+    from bot.execution_engine import BotState, ExecutionEngine
+    from tests.fakes import FakeLiveBroker
+
+    async def _run():
+        eng = ExecutionEngine(BotConfig(mode="PAPER", min_signal_prob=0.5), FakeLiveBroker())
+        eng.entry_block_reason = "model was trained on SYNTHETIC data"
+        eng.state = BotState.PAUSED
+        assert await eng.arm() == "PAUSED"
+        eng.state = BotState.FLAT
+        assert await eng.on_signal("LONG", 0.99, pd.Timestamp("2026-11-03 10:00").to_pydatetime()) is False
+
+    asyncio.run(_run())
+
+
+def test_train_all_records_provenance(tmp_path, monkeypatch):
+    from bot import train_model
+
+    csv = tmp_path / "nifty50_5m.csv"
+    _synthetic(30).reset_index().to_csv(csv, index=False)
+    (tmp_path / "nifty50_5m.csv.meta.json").write_text('{"synthetic": false, "source": "SAHI", "instrument": "NIFTY 50"}')
+    monkeypatch.setenv("SL_PCT", "0.002")
+    monkeypatch.setenv("TARGET_PCT", "0.003")
+    orig = BotConfig.__init__
+
+    def patched(self, *a, **k):
+        orig(self, *a, **k)
+        self.long_model_path = str(tmp_path / "l.joblib")
+        self.short_model_path = str(tmp_path / "s.joblib")
+        self.validation_report_path = str(tmp_path / "r.json")
+
+    monkeypatch.setattr(BotConfig, "__init__", patched)
+    rep = train_model.train_all(str(csv), horizon_bars=12, include_short=False)
+    assert rep["meta"]["instrument"] == "NIFTY 50" and rep["meta"]["synthetic"] is False
+    assert rep["meta"]["trading_days"] == 30

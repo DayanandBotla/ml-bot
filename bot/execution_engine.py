@@ -117,6 +117,7 @@ class ExecutionEngine:
         self.stats = DailyStats()
         self.last_ltp: float = 0.0
         self._lock = asyncio.Lock()
+        self.entry_block_reason: Optional[str] = None  # C5: set when the loaded model must not trade
         self._flatten_next_mono: float = 0.0
         self._flatten_backoff_sec: float = 5.0
 
@@ -231,6 +232,8 @@ class ExecutionEngine:
     def _can_open_trade(self, now: datetime, side: str, prob: float) -> tuple[bool, str]:
         if self.state != BotState.FLAT:
             return False, f"State is {self.state.value}"
+        if self.entry_block_reason:
+            return False, f"Entries blocked: {self.entry_block_reason}"
         if side == "SHORT" and not self.cfg.allow_short:
             return False, "SHORT trades disabled in config"
         thr = self.cfg.entry_threshold()
@@ -258,6 +261,9 @@ class ExecutionEngine:
     async def arm(self) -> str:
         async with self._lock:
             if self.state == BotState.PAUSED:
+                if self.entry_block_reason:
+                    self._emit("WARN", f"Cannot ARM: {self.entry_block_reason}")
+                    return self.state.value
                 if self.stats.realized_pnl <= -self.cfg.max_daily_loss_inr:
                     self._emit(
                         "WARN",

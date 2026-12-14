@@ -70,6 +70,9 @@ class BotConfig:
     label_horizon_bars: int = field(default_factory=lambda: int(os.getenv("LABEL_HORIZON_BARS", "12")))
     enable_time_stop: bool = field(default_factory=lambda: _env_bool("ENABLE_TIME_STOP", True))
 
+    # C5: LIVE refuses models trained on fewer trading days than this (PAPER only warns)
+    min_training_days: int = field(default_factory=lambda: int(os.getenv("MIN_TRAINING_DAYS", "120")))
+
     # Candle & Model Parameters
     timeframe_minutes: int = field(default_factory=lambda: int(os.getenv("TIMEFRAME_MINUTES", "5")))
     min_history_bars: int = 60

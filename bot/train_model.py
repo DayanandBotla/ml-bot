@@ -17,6 +17,7 @@ from sklearn.metrics import roc_auc_score
 from sklearn.model_selection import TimeSeriesSplit
 
 from bot.config import BotConfig
+from bot.model_guard import read_sidecar_meta
 from bot.features import FEATURE_COLS, VOLUME_FEATURES, build_features, select_feature_cols
 
 
@@ -185,6 +186,7 @@ def train_single_side(
     side: str,
     out_model_path: str,
     horizon_bars: int = 12,
+    meta: Optional[dict] = None,
 ) -> dict:
     feat_df = build_features(raw)
     feat_df["target"] = create_triple_barrier_labels(
@@ -260,6 +262,7 @@ def train_single_side(
             "threshold": cfg.min_signal_prob,
             "horizon_bars": horizon_bars,
             "holdout_start": str(holdout_start_ts),
+            "meta": meta or {},
         },
         out_model_path,
     )
@@ -280,23 +283,61 @@ def train_single_side(
     }
 
 
-def train_all(csv_path: str, horizon_bars: int = 12, include_short: bool = True) -> dict:
+def build_training_meta(csv_path: str, raw: pd.DataFrame, instrument: Optional[str], synthetic: Optional[bool]) -> dict:
+    """Provenance stored in the model bundle and checked before PAPER/LIVE trading (C5)."""
+    side_meta = read_sidecar_meta(csv_path)
+    is_synth = bool(synthetic) if synthetic is not None else bool(side_meta.get("synthetic")) or Path(csv_path).name == "sample_5m.csv"
+    days = sorted({ts.date() for ts in raw.index})
+    return {
+        "source_csv": str(csv_path),
+        "data_source": side_meta.get("source", "USER_CSV"),
+        "instrument": instrument or side_meta.get("instrument") or "UNKNOWN",
+        "segment": side_meta.get("segment", ""),
+        "synthetic": is_synth,
+        "start": str(raw.index[0]),
+        "end": str(raw.index[-1]),
+        "trading_days": len(days),
+        "bars": int(len(raw)),
+    }
+
+
+def train_all(
+    csv_path: str,
+    horizon_bars: int = 12,
+    include_short: bool = True,
+    instrument: Optional[str] = None,
+    synthetic: Optional[bool] = None,
+) -> dict:
     cfg = BotConfig()
+    cfg.label_horizon_bars = horizon_bars
     raw = pd.read_csv(csv_path, parse_dates=["datetime"]).set_index("datetime").sort_index()
     required = {"open", "high", "low", "close", "volume"}
     missing = required - set(raw.columns)
     if missing:
         raise ValueError(f"CSV missing required columns: {sorted(missing)}")
+    meta = build_training_meta(csv_path, raw, instrument, synthetic)
+    print(
+        f"Training on {meta['instrument']} ({meta['data_source']}{', SYNTHETIC' if meta['synthetic'] else ''}): "
+        f"{meta['trading_days']} trading days {meta['start']} -> {meta['end']}"
+    )
+    if meta["trading_days"] < cfg.min_training_days:
+        print(
+            f"WARNING: {meta['trading_days']} trading days < MIN_TRAINING_DAYS={cfg.min_training_days}. "
+            "LIVE will refuse this model; PAPER will run but results are not statistically meaningful."
+        )
 
     report = {
         "trained_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "source_csv": str(csv_path),
         "horizon_bars": horizon_bars,
+        "meta": meta,
         "models": {},
     }
-    report["models"]["LONG"] = train_single_side(raw, cfg, "LONG", cfg.long_model_path, horizon_bars=horizon_bars)
+    report["models"]["LONG"] = train_single_side(raw, cfg, "LONG", cfg.long_model_path, horizon_bars=horizon_bars, meta=meta)
     if include_short:
-        report["models"]["SHORT"] = train_single_side(raw, cfg, "SHORT", cfg.short_model_path, horizon_bars=horizon_bars)
+        report["models"]["SHORT"] = train_single_side(
+            raw, cfg, "SHORT", cfg.short_model_path, horizon_bars=horizon_bars, meta=meta
+        )
 
     rep_path = Path(cfg.validation_report_path)
     rep_path.parent.mkdir(parents=True, exist_ok=True)
@@ -310,9 +351,13 @@ def main() -> None:
     parser.add_argument("--csv", required=True, help="Path to historical OHLCV CSV (columns: datetime,open,high,low,close,volume)")
     parser.add_argument("--horizon", type=int, default=None, help="Max bars to reach target before timeout (default: LABEL_HORIZON_BARS)")
     parser.add_argument("--long-only", action="store_true", help="Train only the LONG model")
+    parser.add_argument("--instrument", default=None, help="Instrument the CSV holds, e.g. 'NIFTY 50' (default: from <csv>.meta.json)")
+    parser.add_argument("--synthetic", action="store_true", default=None, help="Mark the data as synthetic (blocks PAPER/LIVE)")
     args = parser.parse_args()
     horizon = args.horizon if args.horizon is not None else BotConfig().label_horizon_bars
-    train_all(args.csv, horizon_bars=horizon, include_short=not args.long_only)
+    train_all(
+        args.csv, horizon_bars=horizon, include_short=not args.long_only, instrument=args.instrument, synthetic=args.synthetic
+    )
 
 
 if __name__ == "__main__":

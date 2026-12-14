@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from datetime import datetime, timedelta
 from pathlib import Path
 import numpy as np
@@ -57,6 +58,9 @@ def generate_sample_csv(output_path: str = "data/sample_5m.csv", days: int = 35)
     out = Path(output_path)
     out.parent.mkdir(parents=True, exist_ok=True)
     pd.DataFrame(rows).to_csv(out, index=False)
+    Path(str(out) + ".meta.json").write_text(
+        json.dumps({"synthetic": True, "source": "SYNTHETIC", "instrument": "SYNTHETIC"}, indent=2), encoding="utf-8"
+    )
     print(f"Generated {len(rows)} 5-min bars -> {out}")
     return out
 

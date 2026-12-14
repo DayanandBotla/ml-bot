@@ -21,6 +21,7 @@ from bot.candle_aggregator import LiveCandleAggregator
 from bot.config import PROJECT_ROOT, BotConfig, now_ist
 from bot.execution_engine import BotState, ExecutionEngine
 from bot.features import FEATURE_COLS, build_features, has_real_volume
+from bot.model_guard import validate_bundle
 from bot.notifier import Notifier
 from bot.signal_filter import compute_position_qty, evaluate_signal_filters
 from bot.sahi_broker import (
@@ -71,6 +72,7 @@ class BotRuntime:
         self.score_history: deque[dict] = deque(maxlen=60)
         self.validation_report: dict = {}
         self.feature_cols: list[str] = list(FEATURE_COLS)
+        self.model_block_reason: Optional[str] = None
         self.ws_clients: set[WebSocket] = set()
 
         self.aggregator = LiveCandleAggregator(timeframe_minutes=self.cfg.timeframe_minutes)
@@ -95,18 +97,36 @@ class BotRuntime:
             self.notifier.send(message)
 
     def load_models(self) -> None:
+        self.model_block_reason = None
+        long_bundle = None
         if Path(self.cfg.long_model_path).exists():
-            bundle = joblib.load(self.cfg.long_model_path)
-            self.long_model = bundle["model"]
-            self.feature_cols = list(bundle.get("feature_cols") or FEATURE_COLS)
+            long_bundle = joblib.load(self.cfg.long_model_path)
+            self.long_model = long_bundle["model"]
+            self.feature_cols = list(long_bundle.get("feature_cols") or FEATURE_COLS)
             self.push_event("INFO", f"Loaded calibrated LONG model ({Path(self.cfg.long_model_path).name}).")
         else:
-            self.push_event("WARN", "LONG model missing. Run `python -m bot.train_model --csv data/sample_5m.csv`.")
+            self.push_event(
+                "WARN",
+                "LONG model missing. Fetch real data (scripts/fetch_sahi_history.py) and run `python -m bot.train_model --csv <file>`.",
+            )
 
+        short_bundle = None
         if Path(self.cfg.short_model_path).exists():
-            bundle = joblib.load(self.cfg.short_model_path)
-            self.short_model = bundle["model"]
+            short_bundle = joblib.load(self.cfg.short_model_path)
+            self.short_model = short_bundle["model"]
             self.push_event("INFO", f"Loaded calibrated SHORT model ({Path(self.cfg.short_model_path).name}).")
+
+        # C5: refuse to trade a model whose provenance does not match this bot
+        blocking, warnings = validate_bundle(long_bundle, self.cfg)
+        if short_bundle is not None and self.cfg.allow_short:
+            b2, w2 = validate_bundle(short_bundle, self.cfg)
+            blocking += [f"SHORT: {m}" for m in b2 if m not in blocking]
+            warnings += [f"SHORT: {m}" for m in w2 if m not in warnings]
+        for w in warnings:
+            self.push_event("WARN", f"Model check: {w}")
+        if blocking:
+            self.model_block_reason = "; ".join(blocking)
+            self.push_event("ERROR", f"Model check FAILED -> entries blocked: {self.model_block_reason}")
 
         if Path(self.cfg.validation_report_path).exists():
             self.validation_report = json.loads(Path(self.cfg.validation_report_path).read_text(encoding="utf-8"))
@@ -166,6 +186,9 @@ class BotRuntime:
         state_path = str(Path(self.cfg.logs_dir) / f"engine_state_{self.cfg.mode.lower()}.json")
         self.engine = ExecutionEngine(self.cfg, broker, event_sink=self.push_event, state_path=state_path)
         self.engine.restore()
+        self.engine.entry_block_reason = self.model_block_reason
+        if self.model_block_reason and self.engine.state == BotState.FLAT:
+            self.engine.state = BotState.PAUSED
 
         try:
             self.broker_info = await broker.connect()

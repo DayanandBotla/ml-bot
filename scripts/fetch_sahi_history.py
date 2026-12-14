@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 from datetime import datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -58,9 +59,22 @@ def fetch_history_to_csv(
         )
 
     df = pd.DataFrame(rows).drop_duplicates(subset=["datetime"]).sort_values("datetime")
-    out_path = Path(out_csv or f"data/{cfg.symbol.lower()}_{size}.csv")
+    data_sym = cfg.signal_symbol if cfg.signal_underlying_mode else cfg.symbol
+    safe_name = "".join(ch for ch in data_sym.lower() if ch.isalnum())
+    out_path = Path(out_csv or f"data/{safe_name}_{size}.csv")
     out_path.parent.mkdir(parents=True, exist_ok=True)
     df.to_csv(out_path, index=False)
+    # Provenance sidecar read by train_model (C5): which instrument this data is, and that it is real.
+    meta_instrument = cfg.signal_symbol if cfg.signal_underlying_mode else cfg.symbol
+    meta_segment = cfg.signal_exchange_segment if cfg.signal_underlying_mode else cfg.exchange_segment
+    Path(str(out_path) + ".meta.json").write_text(
+        json.dumps(
+            {"synthetic": False, "source": "SAHI", "instrument": meta_instrument, "segment": meta_segment,
+             "instrument_id": instrument_id, "size": size, "days": days},
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
     print(f"Saved {len(df)} {size} candles for {cfg.exchange_segment}:{cfg.symbol} -> {out_path}")
     return out_path
 
