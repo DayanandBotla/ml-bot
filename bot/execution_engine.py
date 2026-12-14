@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Callable, Optional
 
 from bot.config import BotConfig, now_ist
+from bot.costs import trade_costs_inr
 from bot.state_store import dump_state, load_state, rebuild_position, rebuild_stats
 from bot.sahi_broker import BrokerAdapter, MarketFillResult, OrderStateUnknown, PaperBrokerAdapter, from_paise, to_paise
 
@@ -217,9 +218,10 @@ class ExecutionEngine:
             self._emit("INFO", f"New trading day {now.date().isoformat()} -> DailyStats reset.")
             self.persist()
 
-    def _compute_fees_inr(self, entry_price: float, exit_price: float, qty: int) -> float:
-        turnover = (entry_price + exit_price) * qty
-        return round((2.0 * self.cfg.brokerage_per_order_inr) + (turnover * self.cfg.statutory_cost_pct), 2)
+    def _compute_fees_inr(
+        self, entry_price: float, exit_price: float, qty: int, side: str = "LONG", segment: str = "", symbol: str = ""
+    ) -> float:
+        return trade_costs_inr(self.cfg, side, entry_price, exit_price, qty, segment=segment, symbol=symbol)
 
     def _can_open_trade(self, now: datetime, side: str, prob: float) -> tuple[bool, str]:
         if self.state != BotState.FLAT:
@@ -764,7 +766,9 @@ class ExecutionEngine:
             else (pos.entry_price - exit_price) * pos.qty
         )
         gross_pnl = round(gross_pnl, 2)
-        fees_inr = self._compute_fees_inr(pos.entry_price, exit_price, pos.qty)
+        fees_inr = self._compute_fees_inr(
+            pos.entry_price, exit_price, pos.qty, side=pos.side, segment=pos.exchange_segment, symbol=pos.symbol
+        )
         pnl = round(gross_pnl - fees_inr, 2)
 
         self.stats.realized_pnl = round(self.stats.realized_pnl + pnl, 2)

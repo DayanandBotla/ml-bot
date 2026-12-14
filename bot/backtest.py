@@ -14,6 +14,7 @@ import pandas as pd
 from sklearn.model_selection import TimeSeriesSplit
 
 from bot.config import BotConfig
+from bot.costs import OPTION_RATES, round_trip_costs, trade_costs_inr
 from bot.features import FEATURE_COLS, build_features
 from bot.sahi_broker import from_paise, to_paise
 from bot.signal_filter import compute_position_qty, evaluate_signal_filters
@@ -63,7 +64,7 @@ class BacktestReport:
     target_pct: float
     slippage_and_cost_pct: float
     brokerage_per_order_inr: float
-    statutory_cost_pct: float
+    cost_model: str
     max_long_prob_pct: float
     max_short_prob_pct: float
     total_trades: int
@@ -212,7 +213,7 @@ def _compute_metrics(
         target_pct=round(cfg.target_pct * 100.0, 3),
         slippage_and_cost_pct=round(cfg.slippage_and_cost_pct * 100.0, 4),
         brokerage_per_order_inr=round(cfg.brokerage_per_order_inr, 2),
-        statutory_cost_pct=round(cfg.statutory_cost_pct * 100.0, 4),
+        cost_model=cfg.cost_model,
         max_long_prob_pct=round(max_long_prob * 100.0, 2),
         max_short_prob_pct=round(max_short_prob * 100.0, 2),
         total_trades=total_trades,
@@ -291,10 +292,11 @@ def simulate_on_scored_bars(
             else (pos.entry_price - fill_exit) * pos.qty
         )
         gross_pnl = round(gross_pnl, 2)
-        fees_inr = round(
-            (2.0 * cfg.brokerage_per_order_inr) + ((pos.entry_price + fill_exit) * pos.qty * cfg.statutory_cost_pct),
-            2,
-        )
+        # Spot index cannot be traded: in spot->option mode the spot leg is costed as index futures (closest
+        # tradable proxy); the option overlay applies option costs separately.
+        cost_seg = "NFO" if cfg.signal_underlying_mode else cfg.exchange_segment
+        cost_sym = "NIFTYFUT" if cfg.signal_underlying_mode else cfg.symbol
+        fees_inr = trade_costs_inr(cfg, pos.side, pos.entry_price, fill_exit, pos.qty, segment=cost_seg, symbol=cost_sym)
         pnl = round(gross_pnl - fees_inr, 2)
 
         if pos.entry_date == guard.day:
@@ -712,7 +714,10 @@ def simulate_spot_to_option_overlay(
         exit_prem = round(max(0.05, raw_exit_prem * (1.0 - option_slippage_pct)), 2)
         gross_pnl = round((exit_prem - entry_prem) * option_qty, 2)
         brok = cfg.brokerage_per_order_inr if cfg.brokerage_per_order_inr > 0 else option_brokerage_per_order_inr
-        fees = round((2.0 * brok) + ((entry_prem + exit_prem) * option_qty * option_statutory_pct), 2)
+        if cfg.cost_model == "NONE":
+            fees = 0.0
+        else:
+            fees = round_trip_costs(entry_prem * option_qty, exit_prem * option_qty, OPTION_RATES, brok).total
         net_pnl = round(gross_pnl - fees, 2)
 
         equity += net_pnl
@@ -777,7 +782,7 @@ def print_backtest_report(rep: BacktestReport) -> None:
     print(
         f"Config         : Threshold={rep.threshold_pct:.1f}% | Qty={rep.qty} | "
         f"SL={rep.sl_pct:.2f}% | TGT={rep.target_pct:.2f}% | Slip={rep.slippage_and_cost_pct:.3f}% | "
-        f"Brok={rep.brokerage_per_order_inr:.1f}/ord | Stat={rep.statutory_cost_pct:.3f}% | AllowShort={rep.allow_short}"
+        f"Brok={rep.brokerage_per_order_inr:.1f}/ord | Costs={rep.cost_model} | AllowShort={rep.allow_short}"
     )
     print(f"Max ML Probs   : LONG={rep.max_long_prob_pct:.2f}% | SHORT={rep.max_short_prob_pct:.2f}%")
     print(f"Trades         : {rep.total_trades} (Wins={rep.wins}, Losses={rep.losses}, WinRate={rep.win_rate_pct:.2f}%)")
@@ -854,7 +859,7 @@ def main() -> None:
         cfg.enable_dynamic_sizing = True
     if args.no_fees:
         cfg.brokerage_per_order_inr = 0.0
-        cfg.statutory_cost_pct = 0.0
+        cfg.cost_model = "NONE"
 
     df = pd.read_csv(args.csv, parse_dates=["datetime"]).set_index("datetime").sort_index()
     required = {"open", "high", "low", "close", "volume"}

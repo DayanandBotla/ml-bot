@@ -24,6 +24,7 @@ def _cfg(**kw) -> BotConfig:
         breakeven_trigger_pct=0.5,
         brokerage_per_order_inr=0.0,
         statutory_cost_pct=0.0,
+        cost_model="NONE",
         max_daily_loss_inr=100000.0,
         max_consecutive_losses=5,
     )
@@ -365,3 +366,28 @@ def test_token_staleness_follows_six_am_expiry():
     assert adapter.token_is_stale(datetime(2026, 12, 14, 14, 0)) is False
     assert adapter.token_is_stale(datetime(2026, 12, 15, 5, 59)) is False
     assert adapter.token_is_stale(datetime(2026, 12, 15, 8, 50)) is True
+
+
+# ---------------------------------------------------------------- H5: itemized costs
+def test_option_round_trip_costs_match_hand_calculation():
+    from bot.costs import OPTION_RATES, round_trip_costs
+
+    # 130 qty bought at 150, sold at 150: turnover 39,000
+    c = round_trip_costs(19500.0, 19500.0, OPTION_RATES, 20.0)
+    assert round(c.stt, 2) == 29.25          # 0.15% of sell premium
+    assert round(c.exchange, 2) == 13.66     # 0.03503% of turnover
+    assert abs(c.stamp - 0.585) < 1e-9     # 0.003% of buy
+    assert round(c.gst, 2) == round((40 + c.exchange + c.sebi) * 0.18, 2)
+    assert 92.0 < c.total < 94.0
+
+
+def test_engine_books_itemized_option_costs():
+    async def _run():
+        broker = FakeLiveBroker(fill_price=150.0)
+        cfg = _cfg(cost_model="ITEMIZED", brokerage_per_order_inr=20.0, qty=130)
+        eng = ExecutionEngine(cfg, broker)
+        assert await eng.on_signal("LONG", 0.9, T0, trade_segment="NFO", trade_symbol="NIFTY26DEC24500CE")
+        await eng.trigger_kill_switch(T0 + timedelta(minutes=1))
+        assert 92.0 < eng.stats.trade_log[-1]["fees_inr"] < 94.0
+
+    asyncio.run(_run())

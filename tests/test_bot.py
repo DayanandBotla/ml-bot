@@ -94,6 +94,7 @@ def test_execution_discipline_breakeven_trail_and_kill_switch():
             slippage_and_cost_pct=0.0,
             brokerage_per_order_inr=0.0,
             statutory_cost_pct=0.0,
+            cost_model="NONE",
             sl_modify_min_interval_sec=0.0,
             max_consecutive_losses=2,
             cooldown_seconds_after_loss=600,
@@ -177,6 +178,7 @@ def test_backtest_conservative_tiebreak_and_daily_guardrails():
         slippage_and_cost_pct=0.0,
         brokerage_per_order_inr=0.0,
         statutory_cost_pct=0.0,
+        cost_model="NONE",
         max_consecutive_losses=1,
         cooldown_seconds_after_loss=0,
         enforce_session_hours=True,
@@ -290,6 +292,7 @@ def test_execution_race_breakeven_failure_and_kill_switch_safety():
             breakeven_trigger_pct=0.005,
             brokerage_per_order_inr=0.0,
             statutory_cost_pct=0.0,
+            cost_model="NONE",
             max_daily_loss_inr=100.0,
             enforce_session_hours=True,
         )
@@ -401,6 +404,7 @@ def test_spot_to_option_resolver_and_execution_routing():
         option_trail_step_pct=0.08,
         brokerage_per_order_inr=0.0,
         statutory_cost_pct=0.0,
+        cost_model="NONE",
         slippage_and_cost_pct=0.0,
     )
     adapter = SahiBrokerAdapter(cfg)
