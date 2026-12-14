@@ -701,48 +701,93 @@ def simulate_spot_to_option_overlay(
     spot_report: BacktestReport,
     cfg: BotConfig,
     *,
-    base_premium_inr: float = 150.0,
+    spot_df: Optional[pd.DataFrame] = None,
+    iv: float = 0.13,
+    dte_days: float = 3.0,
     delta: float = 0.50,
-    gamma: float = 0.0007,
-    theta_per_hour_inr: float = 1.8,
     option_qty: int = 65,
     option_slippage_pct: float = 0.0040,
+    stop_extra_slippage_pct: float = 0.01,
     option_brokerage_per_order_inr: float = 20.0,
-    option_statutory_pct: float = 0.000625,
+    base_premium_inr: Optional[float] = None,
+    gamma: Optional[float] = None,
+    theta_per_hour_inr: Optional[float] = None,
 ) -> dict:
     """
-    Estimate ATM CE/PE option PnL from real Nifty Spot trades (delta-gamma-theta model).
-    Clearly marked as an analytical option approximation when expired historical option chains are unavailable.
-    """
-    mapped_trades = []
-    equity = 0.0
-    peak = 0.0
-    max_dd = 0.0
-    cur_streak = 0
-    longest_streak = 0
+    ILLUSTRATIVE ATM option PnL modelled from spot trades (H4). This is NOT a measurement: it assumes an ATM
+    premium, delta, gamma and theta from a Black-Scholes approximation and ignores IV changes and the actual
+    strike/expiry. Use real historical option candles before trusting any option number.
 
-    for t in spot_report.trades:
+    Improvements over the previous fixed-Rs150 model:
+      - premium, gamma and theta scale with the spot level, IV and days to expiry;
+      - refuses (valid=False) when the "spot" series is not index-like (e.g. the Rs180 synthetic sample);
+      - when `spot_df` is given, the premium path is walked bar by bar so the option disaster stop can trigger
+        before the spot exit (path dependence), with extra slippage on stop fills;
+      - costs use the itemized option cost model.
+    """
+    trades_in = spot_report.trades
+    spot_levels = [float(t["entry"]) for t in trades_in]
+    median_spot = float(np.median(spot_levels)) if spot_levels else 0.0
+    valid = median_spot >= 1000.0
+    warning = None if valid else (
+        f"Spot level {median_spot:.2f} is not index-like: the option model assumes NIFTY-scale prices. Result is meaningless."
+    )
+
+    T = max(dte_days, 0.25) / 365.0
+    def _premium(spot: float) -> float:
+        return 0.4 * spot * iv * math.sqrt(T)
+
+    mapped_trades = []
+    equity = peak = max_dd = 0.0
+    cur_streak = longest_streak = 0
+    stop_pct = cfg.option_disaster_sl_pct if (cfg.signal_underlying_mode and cfg.exit_mode == "SPOT") else cfg.option_sl_pct
+    tgt_pct = None if (cfg.signal_underlying_mode and cfg.exit_mode == "SPOT") else cfg.option_target_pct
+
+    for t in trades_in:
         opt_type = "CE" if t["side"] == "LONG" else "PE"
+        sign = 1.0 if t["side"] == "LONG" else -1.0
         spot_entry = float(t["entry"])
         spot_exit = float(t["exit"])
-        d_spot = (spot_exit - spot_entry) if t["side"] == "LONG" else (spot_entry - spot_exit)
-
         dt_in = datetime.strptime(t["entry_time"], "%Y-%m-%d %H:%M:%S")
         dt_out = datetime.strptime(t["exit_time"], "%Y-%m-%d %H:%M:%S")
-        hold_hours = max(0.083, (dt_out - dt_in).total_seconds() / 3600.0)
 
-        est_move = (delta * d_spot) + (0.5 * gamma * (d_spot ** 2) * (1.0 if d_spot >= 0 else -1.0)) - (theta_per_hour_inr * hold_hours)
-        entry_prem = round(base_premium_inr * (1.0 + option_slippage_pct), 2)
-        raw_exit_prem = max(1.0, base_premium_inr + est_move)
+        prem0 = base_premium_inr or _premium(spot_entry)
+        g = gamma if gamma is not None else 0.4 / max(1e-9, spot_entry * iv * math.sqrt(T))
+        th_hr = theta_per_hour_inr if theta_per_hour_inr is not None else prem0 / (2.0 * max(dte_days, 0.25)) / 6.25
 
-        sl_prem = round(entry_prem * (1.0 - cfg.option_sl_pct), 2)
-        tgt_prem = round(entry_prem * (1.0 + cfg.option_target_pct), 2)
-        if raw_exit_prem <= sl_prem:
-            raw_exit_prem = sl_prem
-        elif raw_exit_prem >= tgt_prem:
-            raw_exit_prem = tgt_prem
+        def _prem_at(spot: float, hours: float) -> float:
+            d = sign * (spot - spot_entry)
+            return max(0.05, prem0 + delta * d + 0.5 * g * d * d - th_hr * hours)
 
-        exit_prem = round(max(0.05, raw_exit_prem * (1.0 - option_slippage_pct)), 2)
+        entry_prem = round(prem0 * (1.0 + option_slippage_pct), 2)
+        stop_prem = entry_prem * (1.0 - stop_pct)
+        tgt_prem = entry_prem * (1.0 + tgt_pct) if tgt_pct else None
+        reason = t["reason"]
+        exit_raw = None
+
+        if spot_df is not None:
+            path = spot_df[(spot_df.index > dt_in) & (spot_df.index <= dt_out)]
+            for ts, bar in path.iterrows():
+                hrs = (ts.to_pydatetime() - dt_in).total_seconds() / 3600.0
+                adverse = bar["low"] if sign > 0 else bar["high"]
+                favourable = bar["high"] if sign > 0 else bar["low"]
+                if _prem_at(adverse, hrs) <= stop_prem:
+                    exit_raw = stop_prem * (1.0 - stop_extra_slippage_pct)
+                    reason = "OPTION_DISASTER_STOP" if tgt_pct is None else "OPTION_SL"
+                    break
+                if tgt_prem is not None and _prem_at(favourable, hrs) >= tgt_prem:
+                    exit_raw = tgt_prem
+                    reason = "OPTION_TARGET"
+                    break
+        if exit_raw is None:
+            hold_hours = max(0.083, (dt_out - dt_in).total_seconds() / 3600.0)
+            exit_raw = _prem_at(spot_exit, hold_hours)
+            if exit_raw <= stop_prem:
+                exit_raw = stop_prem * (1.0 - stop_extra_slippage_pct)
+            elif tgt_prem is not None and exit_raw >= tgt_prem:
+                exit_raw = tgt_prem
+
+        exit_prem = round(max(0.05, exit_raw * (1.0 - option_slippage_pct)), 2)
         gross_pnl = round((exit_prem - entry_prem) * option_qty, 2)
         brok = cfg.brokerage_per_order_inr if cfg.brokerage_per_order_inr > 0 else option_brokerage_per_order_inr
         if cfg.cost_model == "NONE":
@@ -775,7 +820,7 @@ def simulate_spot_to_option_overlay(
                 "gross_pnl": gross_pnl,
                 "fees_inr": fees,
                 "pnl": net_pnl,
-                "reason": t["reason"],
+                "reason": reason,
             }
         )
 
@@ -787,7 +832,11 @@ def simulate_spot_to_option_overlay(
     pf = round(gross_win / gross_loss, 3) if gross_loss > 0 else (None if gross_win == 0 else 999.0)
     net_total = round(sum(x["pnl"] for x in mapped_trades), 2)
     return {
-        "model": f"ATM delta={delta} base_prem={base_premium_inr} qty={option_qty} opt_slip={option_slippage_pct:.2%}",
+        "ILLUSTRATIVE": "Modelled option PnL (BS approximation), not measured on option prices.",
+        "valid": valid,
+        "warning": warning,
+        "model": f"ATM iv={iv:.0%} dte={dte_days}d delta={delta} qty={option_qty} opt_slip={option_slippage_pct:.2%} "
+        f"stop={stop_pct:.0%} path={'bars' if spot_df is not None else 'endpoints'}",
         "trades": n,
         "wins": len(wins),
         "losses": len(losses),
@@ -925,9 +974,13 @@ def main() -> None:
 
     payload = asdict(report)
     if args.spot_to_option:
-        opt_summary = simulate_spot_to_option_overlay(report, cfg, option_qty=max(65, cfg.qty if cfg.qty >= 65 else 65))
+        opt_summary = simulate_spot_to_option_overlay(
+            report, cfg, spot_df=df, option_qty=max(65, cfg.qty if cfg.qty >= 65 else 65)
+        )
         payload["option_simulation"] = opt_summary
-        print("\n=== Simulated ATM CE/PE Option Overlay (Analytical Approximation) ===")
+        print("\n=== ILLUSTRATIVE ATM CE/PE Option Overlay (modelled, NOT measured on option prices) ===")
+        if not opt_summary["valid"]:
+            print(f"WARNING: {opt_summary['warning']}")
         print(
             f"Trades={opt_summary['trades']} (W={opt_summary['wins']}/L={opt_summary['losses']}, WR={opt_summary['win_rate_pct']:.2f}%) | "
             f"Gross={opt_summary['gross_pnl_inr']:+.2f} | Fees={opt_summary['total_fees_inr']:.2f} | "

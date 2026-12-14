@@ -490,4 +490,5 @@ def test_spot_to_option_resolver_and_execution_routing():
     spot_rep = simulate_on_scored_bars(df, p_l, pd.Series(0.0, index=df.index), BotConfig(min_signal_prob=0.8))
     overlay = simulate_spot_to_option_overlay(spot_rep, cfg)
     assert overlay["trades"] == spot_rep.total_trades
+    assert overlay["valid"] is False  # Rs200 "spot" is not index-like: flagged, never silently trusted
 

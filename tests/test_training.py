@@ -143,3 +143,24 @@ def test_train_all_records_provenance(tmp_path, monkeypatch):
     rep = train_model.train_all(str(csv), horizon_bars=12, include_short=False)
     assert rep["meta"]["instrument"] == "NIFTY 50" and rep["meta"]["synthetic"] is False
     assert rep["meta"]["trading_days"] == 30
+
+
+def test_option_overlay_is_path_dependent_and_scale_aware():
+    from datetime import datetime as dt
+    from bot.backtest import BacktestReport, simulate_spot_to_option_overlay
+
+    idx = pd.date_range("2026-11-03 10:00", periods=6, freq="5min")
+    spot = pd.DataFrame(
+        {"open": [25000, 25000, 24700, 24900, 25060, 25075], "high": [25010, 25010, 24750, 24950, 25080, 25080],
+         "low": [24990, 24990, 24600, 24880, 25050, 25070], "close": [25000, 24990, 24700, 24950, 25075, 25075],
+         "volume": 0.0}, index=idx)
+    trade = {"entry_time": "2026-11-03 10:00:00", "exit_time": "2026-11-03 10:25:00", "side": "LONG",
+             "entry": 25000.0, "exit": 25075.0, "ml_prob_pct": 60.0, "reason": "SPOT_TARGET"}
+    rep = BacktestReport(**{f: None for f in BacktestReport.__dataclass_fields__ if f not in ("trades",)}, trades=[trade])
+    cfg = BotConfig(signal_underlying_mode=True, exit_mode="SPOT", option_disaster_sl_pct=0.35, cost_model="NONE")
+    endpoints = simulate_spot_to_option_overlay(rep, cfg)
+    with_path = simulate_spot_to_option_overlay(rep, cfg, spot_df=spot)
+    assert endpoints["valid"] is True
+    assert endpoints["mapped_trades"][0]["pnl"] > 0                       # endpoints alone look like a win
+    assert with_path["mapped_trades"][0]["reason"] == "OPTION_DISASTER_STOP"  # the -400pt dip hit the stop first
+    assert with_path["mapped_trades"][0]["pnl"] < 0
