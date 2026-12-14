@@ -49,6 +49,18 @@ class BotConfig:
     lot_size: int = 1
     freeze_quantity: int = 0  # 0 = unbounded / unknown
 
+    # Underlying Spot Signal -> ATM CE/PE Option Execution Mode
+    signal_underlying_mode: bool = field(default_factory=lambda: _env_bool("SIGNAL_UNDERLYING_MODE", False))
+    signal_exchange_segment: str = field(default_factory=lambda: os.getenv("SAHI_SIGNAL_SEGMENT", "NSE").upper())
+    signal_symbol: str = field(default_factory=lambda: os.getenv("SAHI_SIGNAL_SYMBOL", "NIFTY 50"))
+    signal_instrument_id: int = field(default_factory=lambda: int(os.getenv("SAHI_SIGNAL_INSTRUMENT_ID", "0")))
+    option_strike_offset_steps: int = field(default_factory=lambda: int(os.getenv("OPTION_STRIKE_OFFSET_STEPS", "0")))
+    option_min_dte_days: int = field(default_factory=lambda: int(os.getenv("OPTION_MIN_DTE_DAYS", "0")))
+    option_sl_pct: float = field(default_factory=lambda: float(os.getenv("OPTION_SL_PCT", "0.15")))
+    option_target_pct: float = field(default_factory=lambda: float(os.getenv("OPTION_TARGET_PCT", "0.25")))
+    option_breakeven_trigger_pct: float = field(default_factory=lambda: float(os.getenv("OPTION_BREAKEVEN_TRIGGER_PCT", "0.12")))
+    option_trail_step_pct: float = field(default_factory=lambda: float(os.getenv("OPTION_TRAIL_STEP_PCT", "0.08")))
+
     # Candle & Model Parameters
     timeframe_minutes: int = field(default_factory=lambda: int(os.getenv("TIMEFRAME_MINUTES", "5")))
     min_history_bars: int = 60
@@ -142,4 +154,9 @@ class BotConfig:
             "enable_reentry_guard": self.enable_reentry_guard,
             "enable_spread_filter": self.enable_spread_filter,
             "enable_dynamic_sizing": self.enable_dynamic_sizing,
+            "signal_underlying_mode": self.signal_underlying_mode,
+            "signal_symbol": self.signal_symbol,
+            "signal_instrument_id": self.signal_instrument_id,
+            "option_sl_pct": round(self.option_sl_pct, 4),
+            "option_target_pct": round(self.option_target_pct, 4),
         }

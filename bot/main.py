@@ -79,6 +79,7 @@ class BotRuntime:
         self._stale_warned: bool = False
         self._last_broadcast_mono: float = 0.0
         self._watchdog_task: Optional[asyncio.Task] = None
+        self._active_option_id: int = 0
 
     def push_event(self, level: str, message: str) -> None:
         self.events.appendleft(
@@ -103,20 +104,25 @@ class BotRuntime:
 
     async def preload_warmup(self, broker) -> None:
         sample_csv = PROJECT_ROOT / "data" / "sample_5m.csv"
-        if self.cfg.mode == "SIMULATOR" and sample_csv.exists():
-            df = pd.read_csv(sample_csv, parse_dates=["datetime"]).set_index("datetime").sort_index()
-            loaded = self.aggregator.preload_history(df.tail(80))
-            self.push_event("INFO", f"Preloaded {loaded} warm-up bars for instant simulator ML scoring.")
-        elif self.cfg.mode in ("LIVE", "PAPER") and self.cfg.instrument_id > 0:
+        nifty_csv = PROJECT_ROOT / "data" / "nifty50_spot_5m.csv"
+        warmup_id = self.cfg.signal_instrument_id if self.cfg.signal_underlying_mode else self.cfg.instrument_id
+
+        if self.cfg.mode == "SIMULATOR":
+            csv_src = nifty_csv if (self.cfg.signal_underlying_mode and nifty_csv.exists()) else sample_csv
+            if csv_src.exists():
+                df = pd.read_csv(csv_src, parse_dates=["datetime"]).set_index("datetime").sort_index()
+                loaded = self.aggregator.preload_history(df.tail(80))
+                self.push_event("INFO", f"Preloaded {loaded} warm-up bars from {csv_src.name}.")
+        elif self.cfg.mode in ("LIVE", "PAPER") and warmup_id > 0:
             try:
                 hist = await broker.get_historical_candles(
-                    self.cfg.instrument_id, self.cfg.timeframe_minutes, bars=120
+                    warmup_id, self.cfg.timeframe_minutes, bars=120
                 )
                 if not hist.empty:
                     cur_bucket = self.aggregator._bucket(now_ist())
                     closed = hist[hist.index < cur_bucket]
                     loaded = self.aggregator.preload_history(closed)
-                    self.push_event("INFO", f"Preloaded {loaded} closed Sahi candles for instant warm-up.")
+                    self.push_event("INFO", f"Preloaded {loaded} closed Sahi candles (ID={warmup_id}) for instant warm-up.")
             except Exception as exc:
                 self.push_event("WARN", f"Historical warm-up fetch skipped ({exc}); collecting live bars.")
 
@@ -137,7 +143,21 @@ class BotRuntime:
 
         try:
             self.broker_info = await broker.connect()
-            self.push_event("INFO", f"Connected [{self.cfg.mode}] -> {self.cfg.exchange_segment}:{self.cfg.symbol} (ID={self.cfg.instrument_id})")
+            if self.cfg.signal_underlying_mode:
+                if self.cfg.signal_instrument_id <= 0:
+                    sig_info = await broker.resolve_signal_instrument(
+                        self.cfg.signal_symbol, self.cfg.signal_exchange_segment
+                    )
+                    self.cfg.signal_instrument_id = int(sig_info["id"])
+                self.push_event(
+                    "INFO",
+                    f"Connected [{self.cfg.mode}] Spot->Option mode | Signal={self.cfg.signal_exchange_segment}:{self.cfg.signal_symbol} (ID={self.cfg.signal_instrument_id})",
+                )
+            else:
+                self.push_event(
+                    "INFO",
+                    f"Connected [{self.cfg.mode}] -> {self.cfg.exchange_segment}:{self.cfg.symbol} (ID={self.cfg.instrument_id})",
+                )
             await self.engine.reconcile_broker_state()
         except Exception as exc:
             self.push_event("ERROR", f"Broker connection error: {exc}. Falling back to PAUSED state.")
@@ -147,6 +167,7 @@ class BotRuntime:
 
         loop = asyncio.get_running_loop()
         if self.cfg.mode in ("LIVE", "PAPER") and self.sahi_adapter and self.sahi_adapter.api is not None:
+            feed_id = self.cfg.signal_instrument_id if self.cfg.signal_underlying_mode else self.cfg.instrument_id
             self.feed_runner = SahiFeedRunner(
                 sahi_adapter=self.sahi_adapter,
                 loop=loop,
@@ -156,8 +177,9 @@ class BotRuntime:
                 on_spread=self._set_spread,
                 on_error=lambda msg: self.push_event("ERROR", msg),
                 on_order_reconnect=self.engine.reconcile_broker_state,
+                on_instrument_tick=self.on_instrument_tick,
             )
-            self.feed_runner.start(self.cfg.instrument_id)
+            self.feed_runner.start(feed_id)
         else:
             self.feed_runner = SimulatorFeedRunner(
                 on_tick=self.on_tick,
@@ -219,7 +241,14 @@ class BotRuntime:
         except asyncio.CancelledError:
             pass
 
-    async def on_tick(self, ts: datetime, ltp: float, volume_today: Optional[float]) -> None:
+    async def on_instrument_tick(
+        self,
+        instrument_id: int,
+        ts: datetime,
+        ltp: float,
+        volume_today: Optional[float],
+        spread_pct: Optional[float] = None,
+    ) -> None:
         if self.engine is None:
             return
 
@@ -227,16 +256,35 @@ class BotRuntime:
         if self._stale_warned:
             self._stale_warned = False
             self.feed_status = "CONNECTED"
+        if spread_pct is not None:
+            self.last_spread_pct = spread_pct
 
-        await self.engine.on_tick(ltp, ts)
+        is_signal_tick = (
+            not self.cfg.signal_underlying_mode
+            or instrument_id <= 0
+            or instrument_id == self.cfg.signal_instrument_id
+        )
 
-        vol_delta = self.aggregator.compute_volume_delta(ts, volume_today, fallback_delta=0.0)
-        closed_df = self.aggregator.add_tick(ts, ltp, vol_delta)
-        closed_now = closed_df is not None and len(closed_df) >= self.cfg.min_history_bars
-        if closed_now:
-            await self._score_closed_candle(closed_df, ts)
+        await self.engine.on_tick(ltp, ts, instrument_id=instrument_id if instrument_id > 0 else None)
+
+        # Unsubscribe option stream once position is closed
+        if self._active_option_id > 0 and self.engine.position is None:
+            if isinstance(self.feed_runner, SahiFeedRunner) and self._active_option_id != self.cfg.signal_instrument_id:
+                self.feed_runner.unsubscribe_instrument(self._active_option_id)
+            self._active_option_id = 0
+
+        closed_now = False
+        if is_signal_tick:
+            vol_delta = self.aggregator.compute_volume_delta(ts, volume_today, fallback_delta=0.0)
+            closed_df = self.aggregator.add_tick(ts, ltp, vol_delta)
+            closed_now = closed_df is not None and len(closed_df) >= self.cfg.min_history_bars
+            if closed_now:
+                await self._score_closed_candle(closed_df, ts)
 
         await self.broadcast_state(force=closed_now)
+
+    async def on_tick(self, ts: datetime, ltp: float, volume_today: Optional[float]) -> None:
+        await self.on_instrument_tick(0, ts, ltp, volume_today, None)
 
     async def _score_closed_candle(self, closed_df: pd.DataFrame, ts: datetime) -> None:
         feat_df = build_features(closed_df)
@@ -289,16 +337,77 @@ class BotRuntime:
             self.cfg,
             bars_since_last_loss=bars_since_loss,
             last_loss_side=self.engine.stats.last_loss_side,
-            spread_pct=self.last_spread_pct,
+            spread_pct=None if self.cfg.signal_underlying_mode else self.last_spread_pct,
             tick_age_sec=tick_age,
         )
         if not decision.allowed:
             self.push_event("INFO", f"Signal FILTERED ({sig_side}): {decision.reason} [{decision.details}]")
             return
 
-        qty_override = compute_position_qty(float(closed_df["close"].iloc[-1]), self.cfg)
-        self.push_event("INFO", f"Signal PASSED ({sig_side}): {decision.details} qty={qty_override}")
-        await self.engine.on_signal(sig_side, sig_prob, ts, qty_override=qty_override)
+        if not self.cfg.signal_underlying_mode:
+            qty_override = compute_position_qty(float(closed_df["close"].iloc[-1]), self.cfg)
+            self.push_event("INFO", f"Signal PASSED ({sig_side}): {decision.details} qty={qty_override}")
+            await self.engine.on_signal(sig_side, sig_prob, ts, qty_override=qty_override)
+            return
+
+        opt_type = "CE" if sig_side == "LONG" else "PE"
+        try:
+            opt = await self.engine.broker.resolve_option_contract(
+                self.cfg.signal_instrument_id,
+                opt_type,
+                strike_offset_steps=self.cfg.option_strike_offset_steps,
+                min_dte_days=self.cfg.option_min_dte_days,
+            )
+        except Exception as exc:
+            self.push_event("ERROR", f"Option chain resolve failed for {opt_type}: {exc}")
+            return
+
+        opt_spread = opt.get("spread_pct")
+        if self.cfg.enable_spread_filter and opt_spread is not None and opt_spread > self.cfg.max_spread_pct:
+            self.push_event(
+                "INFO",
+                f"Signal FILTERED ({sig_side}->{opt['symbol']}): Wide option spread {opt_spread:.2%} > {self.cfg.max_spread_pct:.2%}",
+            )
+            return
+
+        lot = int(opt.get("lot_size") or 65)
+        frz = int(opt.get("freeze_quantity") or 0)
+        opt_ltp = float(opt.get("ltp_inr") or 0.0)
+        if self.cfg.enable_dynamic_sizing and opt_ltp > 0:
+            stop_dist = max(float(opt.get("tick_size_inr") or 0.05), opt_ltp * self.cfg.option_sl_pct)
+            lots = max(1, int(self.cfg.max_risk_per_trade_inr // (stop_dist * lot)))
+            qty_override = lots * lot
+        else:
+            qty_override = max(lot, (self.cfg.qty // lot) * lot)
+        if frz > 0 and qty_override > frz:
+            qty_override = max(lot, (frz // lot) * lot)
+
+        if isinstance(self.engine.broker, PaperBrokerAdapter) and opt_ltp > 0:
+            self.engine.broker.update_ltp(opt["symbol"], opt_ltp)
+
+        self.push_event(
+            "INFO",
+            f"Signal PASSED ({sig_side} -> {opt['symbol']} @ {opt_ltp:.2f}): {decision.details} qty={qty_override}",
+        )
+        opened = await self.engine.on_signal(
+            side="LONG",
+            prob=sig_prob,
+            now=ts,
+            qty_override=qty_override,
+            trade_symbol=opt["symbol"],
+            trade_segment=opt["exchange_segment"],
+            trade_instrument_id=int(opt["instrument_id"]),
+            trade_tick_size_inr=float(opt["tick_size_inr"]),
+            sl_pct_override=self.cfg.option_sl_pct,
+            target_pct_override=self.cfg.option_target_pct,
+            be_trigger_override=self.cfg.option_breakeven_trigger_pct,
+            trail_step_override=self.cfg.option_trail_step_pct,
+            signal_direction=sig_side,
+        )
+        if opened and int(opt["instrument_id"]) > 0:
+            self._active_option_id = int(opt["instrument_id"])
+            if isinstance(self.feed_runner, SahiFeedRunner):
+                self.feed_runner.subscribe_instrument(self._active_option_id)
 
     def snapshot(self) -> dict:
         eng = self.engine

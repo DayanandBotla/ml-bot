@@ -6,3 +6,5 @@ __pycache__/
 logs/*.csv
 artifacts/*.joblib
 artifacts/*.json
+data/*.csv
+!data/sample_5m.csv

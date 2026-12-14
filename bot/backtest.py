@@ -589,6 +589,186 @@ def run_walk_forward_backtest(
     )
 
 
+def run_chronological_split_backtest(
+    df: pd.DataFrame,
+    cfg: BotConfig,
+    *,
+    train_until: str,
+    test_from: str,
+    horizon_bars: int = 24,
+    source_csv: str = "",
+) -> BacktestReport:
+    """
+    Chronological train/test split backtest:
+    Trains calibrated LightGBM models strictly on `df <= train_until`
+    (with purged calibration split) and evaluates strictly out-of-sample
+    on `df >= test_from`.
+    """
+    feat_df = build_features(df)
+    long_target = create_triple_barrier_labels(
+        feat_df, cfg.sl_pct, cfg.target_pct, cfg.slippage_and_cost_pct, horizon_bars=horizon_bars, side="LONG"
+    )
+    short_target = (
+        create_triple_barrier_labels(
+            feat_df, cfg.sl_pct, cfg.target_pct, cfg.slippage_and_cost_pct, horizon_bars=horizon_bars, side="SHORT"
+        )
+        if cfg.allow_short
+        else pd.Series(0.0, index=df.index)
+    )
+
+    train_cut = pd.Timestamp(train_until)
+    test_start = pd.Timestamp(test_from)
+    if test_start <= train_cut:
+        raise ValueError(f"test_from ({test_from}) must be strictly after train_until ({train_until})")
+
+    train_idx = feat_df.index[feat_df.index <= train_cut]
+    train_valid = train_idx.intersection(feat_df.dropna(subset=FEATURE_COLS).index).intersection(long_target.dropna().index)
+    if cfg.allow_short:
+        train_valid = train_valid.intersection(short_target.dropna().index)
+
+    if len(train_valid) < 400:
+        raise ValueError(f"Not enough training bars ({len(train_valid)}) up to {train_until}.")
+
+    X_tr_all = feat_df.loc[train_valid, FEATURE_COLS]
+    y_l_all = long_target.loc[train_valid].astype(int)
+    y_s_all = short_target.loc[train_valid].astype(int)
+
+    split_pt = int(len(X_tr_all) * 0.85)
+    tr_end = max(1, split_pt - horizon_bars)
+
+    m_long = fit_calibrated_lgbm(X_tr_all.iloc[:tr_end], y_l_all.iloc[:tr_end], X_tr_all.iloc[split_pt:], y_l_all.iloc[split_pt:])
+    m_short = (
+        fit_calibrated_lgbm(X_tr_all.iloc[:tr_end], y_s_all.iloc[:tr_end], X_tr_all.iloc[split_pt:], y_s_all.iloc[split_pt:])
+        if cfg.allow_short
+        else None
+    )
+
+    valid_mask = ~feat_df[FEATURE_COLS].isna().any(axis=1)
+    oos_mask = valid_mask & (df.index >= test_start)
+    valid_X = feat_df.loc[valid_mask, FEATURE_COLS]
+
+    long_probs = pd.Series(np.nan, index=df.index, dtype=float)
+    short_probs = pd.Series(np.nan, index=df.index, dtype=float)
+    long_probs.loc[valid_X.index] = m_long.predict_proba(valid_X)[:, 1]
+    if m_short is not None:
+        short_probs.loc[valid_X.index] = m_short.predict_proba(valid_X)[:, 1]
+
+    return simulate_on_scored_bars(
+        df,
+        long_probs,
+        short_probs,
+        cfg,
+        eval_mask=oos_mask,
+        mode=f"chronological_oos_{test_from}",
+        source_csv=source_csv,
+    )
+
+
+def simulate_spot_to_option_overlay(
+    spot_report: BacktestReport,
+    cfg: BotConfig,
+    *,
+    base_premium_inr: float = 150.0,
+    delta: float = 0.50,
+    gamma: float = 0.0007,
+    theta_per_hour_inr: float = 1.8,
+    option_qty: int = 65,
+    option_slippage_pct: float = 0.0040,
+    option_brokerage_per_order_inr: float = 20.0,
+    option_statutory_pct: float = 0.000625,
+) -> dict:
+    """
+    Estimate ATM CE/PE option PnL from real Nifty Spot trades (delta-gamma-theta model).
+    Clearly marked as an analytical option approximation when expired historical option chains are unavailable.
+    """
+    mapped_trades = []
+    equity = 0.0
+    peak = 0.0
+    max_dd = 0.0
+    cur_streak = 0
+    longest_streak = 0
+
+    for t in spot_report.trades:
+        opt_type = "CE" if t["side"] == "LONG" else "PE"
+        spot_entry = float(t["entry"])
+        spot_exit = float(t["exit"])
+        d_spot = (spot_exit - spot_entry) if t["side"] == "LONG" else (spot_entry - spot_exit)
+
+        dt_in = datetime.strptime(t["entry_time"], "%Y-%m-%d %H:%M:%S")
+        dt_out = datetime.strptime(t["exit_time"], "%Y-%m-%d %H:%M:%S")
+        hold_hours = max(0.083, (dt_out - dt_in).total_seconds() / 3600.0)
+
+        est_move = (delta * d_spot) + (0.5 * gamma * (d_spot ** 2) * (1.0 if d_spot >= 0 else -1.0)) - (theta_per_hour_inr * hold_hours)
+        entry_prem = round(base_premium_inr * (1.0 + option_slippage_pct), 2)
+        raw_exit_prem = max(1.0, base_premium_inr + est_move)
+
+        sl_prem = round(entry_prem * (1.0 - cfg.option_sl_pct), 2)
+        tgt_prem = round(entry_prem * (1.0 + cfg.option_target_pct), 2)
+        if raw_exit_prem <= sl_prem:
+            raw_exit_prem = sl_prem
+        elif raw_exit_prem >= tgt_prem:
+            raw_exit_prem = tgt_prem
+
+        exit_prem = round(max(0.05, raw_exit_prem * (1.0 - option_slippage_pct)), 2)
+        gross_pnl = round((exit_prem - entry_prem) * option_qty, 2)
+        brok = cfg.brokerage_per_order_inr if cfg.brokerage_per_order_inr > 0 else option_brokerage_per_order_inr
+        fees = round((2.0 * brok) + ((entry_prem + exit_prem) * option_qty * option_statutory_pct), 2)
+        net_pnl = round(gross_pnl - fees, 2)
+
+        equity += net_pnl
+        peak = max(peak, equity)
+        max_dd = max(max_dd, peak - equity)
+        if net_pnl < 0:
+            cur_streak += 1
+            longest_streak = max(longest_streak, cur_streak)
+        else:
+            cur_streak = 0
+
+        mapped_trades.append(
+            {
+                "entry_time": t["entry_time"],
+                "exit_time": t["exit_time"],
+                "option_type": opt_type,
+                "spot_signal": t["side"],
+                "spot_entry": spot_entry,
+                "spot_exit": spot_exit,
+                "qty": option_qty,
+                "ml_prob_pct": t["ml_prob_pct"],
+                "est_opt_entry": entry_prem,
+                "est_opt_exit": exit_prem,
+                "gross_pnl": gross_pnl,
+                "fees_inr": fees,
+                "pnl": net_pnl,
+                "reason": t["reason"],
+            }
+        )
+
+    n = len(mapped_trades)
+    wins = [x["pnl"] for x in mapped_trades if x["pnl"] >= 0]
+    losses = [x["pnl"] for x in mapped_trades if x["pnl"] < 0]
+    gross_win = sum(x for x in wins if x > 0)
+    gross_loss = abs(sum(losses))
+    pf = round(gross_win / gross_loss, 3) if gross_loss > 0 else (None if gross_win == 0 else 999.0)
+    net_total = round(sum(x["pnl"] for x in mapped_trades), 2)
+    return {
+        "model": f"ATM delta={delta} base_prem={base_premium_inr} qty={option_qty} opt_slip={option_slippage_pct:.2%}",
+        "trades": n,
+        "wins": len(wins),
+        "losses": len(losses),
+        "win_rate_pct": round((len(wins) / n) * 100.0, 2) if n else 0.0,
+        "gross_pnl_inr": round(sum(x["gross_pnl"] for x in mapped_trades), 2),
+        "total_fees_inr": round(sum(x["fees_inr"] for x in mapped_trades), 2),
+        "net_pnl_inr": net_total,
+        "expectancy_after_costs_inr": round(net_total / n, 2) if n else 0.0,
+        "avg_win_inr": round(float(np.mean(wins)), 2) if wins else 0.0,
+        "avg_loss_inr": round(float(np.mean(losses)), 2) if losses else 0.0,
+        "profit_factor": pf,
+        "max_drawdown_inr": round(max_dd, 2),
+        "longest_losing_streak": longest_streak,
+        "mapped_trades": mapped_trades,
+    }
+
+
 def print_backtest_report(rep: BacktestReport) -> None:
     print(f"\n=== Historical Backtest Report [{rep.mode}] ===")
     print(f"Source CSV     : {rep.source_csv}")
@@ -627,13 +807,17 @@ def print_backtest_report(rep: BacktestReport) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description="Run historical backtest using exact BotConfig & ExecutionEngine discipline.")
     parser.add_argument("--csv", required=True, help="Historical OHLCV CSV (datetime,open,high,low,close,volume)")
-    parser.add_argument("--mode", choices=["model", "walk-forward"], default="model", help="Evaluation mode")
+    parser.add_argument("--mode", choices=["model", "walk-forward", "chronological-split"], default="model", help="Evaluation mode")
+    parser.add_argument("--train-until", default=None, help="Training cutoff timestamp/date for chronological-split")
+    parser.add_argument("--test-from", default=None, help="Out-of-sample test start timestamp/date for chronological-split")
+    parser.add_argument("--spot-to-option", action="store_true", help="Also output ATM CE/PE option PnL simulation")
     parser.add_argument("--oos-tail", type=float, default=None, help="Evaluate only the final fraction of bars (e.g. 0.15)")
     parser.add_argument("--threshold", type=float, default=None, help="Override MIN_SIGNAL_PROB (e.g. 0.70)")
     parser.add_argument("--allow-short", action="store_true", help="Enable SHORT signals during backtest")
     parser.add_argument("--qty", type=int, default=None, help="Override trade quantity")
     parser.add_argument("--sl-pct", type=float, default=None, help="Override SL_PCT (decimal, e.g. 0.004)")
     parser.add_argument("--target-pct", type=float, default=None, help="Override TARGET_PCT (decimal, e.g. 0.005)")
+    parser.add_argument("--slippage", type=float, default=None, help="Override SLIPPAGE_AND_COST_PCT (decimal, e.g. 0.0001)")
     parser.add_argument("--horizon", type=int, default=12, help="Triple-barrier horizon for walk-forward mode")
     parser.add_argument("--enable-volume-filter", action="store_true", help="Enable low-volume chop filter")
     parser.add_argument("--enable-trend-filter", action="store_true", help="Enable EMA spread trend-alignment filter")
@@ -656,6 +840,8 @@ def main() -> None:
         cfg.sl_pct = args.sl_pct
     if args.target_pct is not None:
         cfg.target_pct = args.target_pct
+    if args.slippage is not None:
+        cfg.slippage_and_cost_pct = args.slippage
     if args.enable_volume_filter or args.enable_all_filters:
         cfg.enable_volume_filter = True
     if args.enable_trend_filter or args.enable_all_filters:
@@ -678,14 +864,37 @@ def main() -> None:
 
     if args.mode == "walk-forward":
         report = run_walk_forward_backtest(df, cfg, horizon_bars=args.horizon, source_csv=str(args.csv))
+    elif args.mode == "chronological-split":
+        if not args.train_until or not args.test_from:
+            raise ValueError("--train-until and --test-from are required for chronological-split mode.")
+        report = run_chronological_split_backtest(
+            df,
+            cfg,
+            train_until=args.train_until,
+            test_from=args.test_from,
+            horizon_bars=args.horizon,
+            source_csv=str(args.csv),
+        )
     else:
         report = run_saved_model_backtest(df, cfg, oos_tail=args.oos_tail, source_csv=str(args.csv))
 
     print_backtest_report(report)
 
+    payload = asdict(report)
+    if args.spot_to_option:
+        opt_summary = simulate_spot_to_option_overlay(report, cfg, option_qty=max(65, cfg.qty if cfg.qty >= 65 else 65))
+        payload["option_simulation"] = opt_summary
+        print("\n=== Simulated ATM CE/PE Option Overlay (Analytical Approximation) ===")
+        print(
+            f"Trades={opt_summary['trades']} (W={opt_summary['wins']}/L={opt_summary['losses']}, WR={opt_summary['win_rate_pct']:.2f}%) | "
+            f"Gross={opt_summary['gross_pnl_inr']:+.2f} | Fees={opt_summary['total_fees_inr']:.2f} | "
+            f"Net={opt_summary['net_pnl_inr']:+.2f} INR | Exp={opt_summary['expectancy_after_costs_inr']:+.2f} | "
+            f"PF={opt_summary['profit_factor']} | DD={opt_summary['max_drawdown_inr']:.2f} | Streak={opt_summary['longest_losing_streak']}"
+        )
+
     out_path = Path(args.out_json)
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(json.dumps(asdict(report), indent=2), encoding="utf-8")
+    out_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
     print(f"Saved backtest report -> {out_path}")
 
 

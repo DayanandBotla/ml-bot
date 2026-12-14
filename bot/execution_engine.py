@@ -38,6 +38,13 @@ class Position:
     signal_prob: float
     highest_seen: float
     lowest_seen: float
+    instrument_id: int = 0
+    tick_size_inr: float = 0.05
+    sl_pct: float = 0.0
+    target_pct: float = 0.0
+    breakeven_trigger_pct: float = 0.0
+    trail_step_pct: float = 0.0
+    signal_direction: str = ""
     breakeven_locked: bool = False
     last_sl_modify_monotonic: float = 0.0
 
@@ -94,8 +101,8 @@ class ExecutionEngine:
         if self.event_sink:
             self.event_sink(level, message)
 
-    def _snap(self, price_inr: float) -> float:
-        return from_paise(to_paise(price_inr, self.cfg.tick_size_inr))
+    def _snap(self, price_inr: float, tick_size_inr: Optional[float] = None) -> float:
+        return from_paise(to_paise(price_inr, tick_size_inr or self.cfg.tick_size_inr))
 
     def _append_journal_csv(self, record: dict, event_ts: datetime) -> None:
         logs_dir = Path(self.cfg.logs_dir)
@@ -214,7 +221,22 @@ class ExecutionEngine:
                         exit_px, now_ist(), reason="BROKER_SL_FILLED", sl_already_triggered=True
                     )
 
-    async def on_signal(self, side: str, prob: float, now: datetime, qty_override: Optional[int] = None) -> bool:
+    async def on_signal(
+        self,
+        side: str,
+        prob: float,
+        now: datetime,
+        qty_override: Optional[int] = None,
+        trade_symbol: Optional[str] = None,
+        trade_segment: Optional[str] = None,
+        trade_instrument_id: int = 0,
+        trade_tick_size_inr: Optional[float] = None,
+        sl_pct_override: Optional[float] = None,
+        target_pct_override: Optional[float] = None,
+        be_trigger_override: Optional[float] = None,
+        trail_step_override: Optional[float] = None,
+        signal_direction: Optional[str] = None,
+    ) -> bool:
         async with self._lock:
             self._rollover_if_new_day(now)
             allowed, reason = self._can_open_trade(now, side, prob)
@@ -222,11 +244,18 @@ class ExecutionEngine:
                 self._emit("INFO", f"Signal SKIPPED ({side} {prob:.1%}): {reason}")
                 return False
 
+            target_segment = (trade_segment or self.cfg.exchange_segment).upper()
+            target_symbol = (trade_symbol or self.cfg.symbol).upper()
+            target_tick = trade_tick_size_inr or self.cfg.tick_size_inr
+            sl_pct = sl_pct_override if sl_pct_override is not None else self.cfg.sl_pct
+            target_pct = target_pct_override if target_pct_override is not None else self.cfg.target_pct
+            be_trigger = be_trigger_override if be_trigger_override is not None else self.cfg.breakeven_trigger_pct
+            trail_step = trail_step_override if trail_step_override is not None else self.cfg.trail_step_pct
             order_qty = qty_override if qty_override and qty_override > 0 else self.cfg.qty
             try:
                 fill = await self.broker.place_market_order_verified(
-                    exchange_segment=self.cfg.exchange_segment,
-                    symbol=self.cfg.symbol,
+                    exchange_segment=target_segment,
+                    symbol=target_symbol,
                     side=side,
                     qty=order_qty,
                     product=self.cfg.product,
@@ -244,30 +273,30 @@ class ExecutionEngine:
                 return False
 
             if side == "LONG":
-                sl_price = self._snap(fill_price * (1.0 - self.cfg.sl_pct))
-                target_price = self._snap(fill_price * (1.0 + self.cfg.target_pct))
+                sl_price = self._snap(fill_price * (1.0 - sl_pct), target_tick)
+                target_price = self._snap(fill_price * (1.0 + target_pct), target_tick)
                 exit_side = "SHORT"
             else:
-                sl_price = self._snap(fill_price * (1.0 + self.cfg.sl_pct))
-                target_price = self._snap(fill_price * (1.0 - self.cfg.target_pct))
+                sl_price = self._snap(fill_price * (1.0 + sl_pct), target_tick)
+                target_price = self._snap(fill_price * (1.0 - target_pct), target_tick)
                 exit_side = "LONG"
 
             try:
                 sl_order_id = await self.broker.place_sl_order(
-                    exchange_segment=self.cfg.exchange_segment,
-                    symbol=self.cfg.symbol,
+                    exchange_segment=target_segment,
+                    symbol=target_symbol,
                     side=exit_side,
                     qty=filled_qty,
                     trigger_price_inr=sl_price,
                     product=self.cfg.product,
-                    tick_size_inr=self.cfg.tick_size_inr,
+                    tick_size_inr=target_tick,
                 )
             except Exception as exc:
                 self._emit("ERROR", f"CRITICAL: Broker SL failed ({exc}). Executing EMERGENCY EXIT for x{filled_qty}!")
                 try:
                     await self.broker.place_market_order_verified(
-                        exchange_segment=self.cfg.exchange_segment,
-                        symbol=self.cfg.symbol,
+                        exchange_segment=target_segment,
+                        symbol=target_symbol,
                         side=exit_side,
                         qty=filled_qty,
                         product=self.cfg.product,
@@ -277,9 +306,10 @@ class ExecutionEngine:
                 self.state = BotState.KILL_SWITCH
                 return False
 
+            self.last_ltp = fill_price
             self.position = Position(
-                exchange_segment=self.cfg.exchange_segment,
-                symbol=self.cfg.symbol,
+                exchange_segment=target_segment,
+                symbol=target_symbol,
                 side=side,
                 qty=filled_qty,
                 entry_price=fill_price,
@@ -291,12 +321,19 @@ class ExecutionEngine:
                 signal_prob=prob,
                 highest_seen=fill_price,
                 lowest_seen=fill_price,
+                instrument_id=trade_instrument_id,
+                tick_size_inr=target_tick,
+                sl_pct=sl_pct,
+                target_pct=target_pct,
+                breakeven_trigger_pct=be_trigger,
+                trail_step_pct=trail_step,
+                signal_direction=signal_direction or side,
             )
             self.state = BotState.IN_POSITION
             self.stats.trades_taken += 1
             self._emit(
                 "INFO",
-                f"OPENED {side} {self.cfg.symbol} x{filled_qty} @ {fill_price:.2f} | SL={sl_price:.2f} | TGT={target_price:.2f} | ML={prob:.1%}",
+                f"OPENED {side} {target_segment}:{target_symbol} x{filled_qty} @ {fill_price:.2f} | SL={sl_price:.2f} | TGT={target_price:.2f} | ML={prob:.1%}",
             )
             return True
 
@@ -326,14 +363,18 @@ class ExecutionEngine:
             elif status in ("OPENPARTIAL", "PARTIALFILLED"):
                 self._emit("WARN", f"Broker SL order {oid} partial update: status={status} filled={order.get('filled_qty')}")
 
-    async def on_tick(self, ltp: float, now: datetime) -> None:
-        self.last_ltp = float(ltp)
-        if isinstance(self.broker, PaperBrokerAdapter):
-            self.broker.update_ltp(self.cfg.symbol, self.last_ltp)
-
+    async def on_tick(self, ltp: float, now: datetime, instrument_id: Optional[int] = None) -> None:
         async with self._lock:
             self._rollover_if_new_day(now)
             pos = self.position
+            if pos is not None and pos.instrument_id > 0 and instrument_id is not None and instrument_id != pos.instrument_id:
+                return
+
+            self.last_ltp = float(ltp)
+            if isinstance(self.broker, PaperBrokerAdapter):
+                sym = pos.symbol if pos is not None else self.cfg.symbol
+                self.broker.update_ltp(sym, self.last_ltp)
+
             if self.state != BotState.IN_POSITION or pos is None:
                 return
 
@@ -345,6 +386,9 @@ class ExecutionEngine:
                 return
 
             now_mono = time.monotonic()
+            be_trigger = pos.breakeven_trigger_pct if pos.breakeven_trigger_pct > 0 else self.cfg.breakeven_trigger_pct
+            trail_step = pos.trail_step_pct if pos.trail_step_pct > 0 else self.cfg.trail_step_pct
+            tick_sz = pos.tick_size_inr or self.cfg.tick_size_inr
 
             if pos.side == "LONG":
                 if ltp >= pos.target_price:
@@ -361,13 +405,13 @@ class ExecutionEngine:
                     return
 
                 gain_pct = (pos.highest_seen - pos.entry_price) / pos.entry_price
-                if not pos.breakeven_locked and gain_pct >= self.cfg.breakeven_trigger_pct:
-                    new_sl = self._snap(pos.entry_price * (1.0 + self.cfg.slippage_and_cost_pct))
+                if not pos.breakeven_locked and gain_pct >= be_trigger:
+                    new_sl = self._snap(pos.entry_price * (1.0 + self.cfg.slippage_and_cost_pct), tick_sz)
                     if new_sl > pos.sl_price:
                         if await self._safe_modify_sl(pos, new_sl, now_mono, tag="BREAKEVEN_LOCK"):
                             pos.breakeven_locked = True
                 elif pos.breakeven_locked:
-                    trail_sl = self._snap(pos.highest_seen * (1.0 - self.cfg.trail_step_pct))
+                    trail_sl = self._snap(pos.highest_seen * (1.0 - trail_step), tick_sz)
                     if trail_sl > pos.sl_price and (now_mono - pos.last_sl_modify_monotonic) >= self.cfg.sl_modify_min_interval_sec:
                         await self._safe_modify_sl(pos, trail_sl, now_mono, tag="TRAIL_SL")
 
@@ -386,19 +430,19 @@ class ExecutionEngine:
                     return
 
                 gain_pct = (pos.entry_price - pos.lowest_seen) / pos.entry_price
-                if not pos.breakeven_locked and gain_pct >= self.cfg.breakeven_trigger_pct:
-                    new_sl = self._snap(pos.entry_price * (1.0 - self.cfg.slippage_and_cost_pct))
+                if not pos.breakeven_locked and gain_pct >= be_trigger:
+                    new_sl = self._snap(pos.entry_price * (1.0 - self.cfg.slippage_and_cost_pct), tick_sz)
                     if new_sl < pos.sl_price:
                         if await self._safe_modify_sl(pos, new_sl, now_mono, tag="BREAKEVEN_LOCK"):
                             pos.breakeven_locked = True
                 elif pos.breakeven_locked:
-                    trail_sl = self._snap(pos.lowest_seen * (1.0 + self.cfg.trail_step_pct))
+                    trail_sl = self._snap(pos.lowest_seen * (1.0 + trail_step), tick_sz)
                     if trail_sl < pos.sl_price and (now_mono - pos.last_sl_modify_monotonic) >= self.cfg.sl_modify_min_interval_sec:
                         await self._safe_modify_sl(pos, trail_sl, now_mono, tag="TRAIL_SL")
 
     async def _safe_modify_sl(self, pos: Position, new_sl: float, now_mono: float, tag: str) -> bool:
         try:
-            await self.broker.modify_sl_order(pos.sl_order_id, new_sl, self.cfg.tick_size_inr)
+            await self.broker.modify_sl_order(pos.sl_order_id, new_sl, pos.tick_size_inr or self.cfg.tick_size_inr)
             pos.sl_price = new_sl
             pos.last_sl_modify_monotonic = now_mono
             self._emit("INFO", f"{tag}: {pos.symbol} SL updated -> {new_sl:.2f}")
@@ -473,7 +517,7 @@ class ExecutionEngine:
             self.stats.losses += 1
             self.stats.consecutive_losses += 1
             self.stats.last_loss_time = now
-            self.stats.last_loss_side = pos.side
+            self.stats.last_loss_side = pos.signal_direction or pos.side
 
         record = {
             "entry_time": pos.entry_time.strftime("%H:%M:%S"),

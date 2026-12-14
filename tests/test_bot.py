@@ -6,7 +6,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from bot.backtest import simulate_on_scored_bars
+from bot.backtest import simulate_on_scored_bars, simulate_spot_to_option_overlay
 from bot.candle_aggregator import LiveCandleAggregator
 from bot.config import BotConfig
 from bot.execution_engine import BotState, ExecutionEngine
@@ -387,4 +387,103 @@ def test_signal_filters_and_dynamic_sizing():
     assert compute_position_qty(200.0, cfg) == 260
     # At price=1000, stop_dist=5.0 INR -> 500 // (5*65) = 1 lot = 65
     assert compute_position_qty(1000.0, cfg) == 65
+
+
+def test_spot_to_option_resolver_and_execution_routing():
+    cfg = BotConfig(
+        mode="PAPER",
+        min_signal_prob=0.50,
+        signal_underlying_mode=True,
+        signal_instrument_id=10854,
+        option_sl_pct=0.15,
+        option_target_pct=0.25,
+        option_breakeven_trigger_pct=0.12,
+        option_trail_step_pct=0.08,
+        brokerage_per_order_inr=0.0,
+        statutory_cost_pct=0.0,
+        slippage_and_cost_pct=0.0,
+    )
+    adapter = SahiBrokerAdapter(cfg)
+
+    class FakeOptionAPI:
+        def get_option_expiries(self, uid):
+            return {"expiries": ["2026-12-15", "2026-12-22"]}
+
+        def get_option_chain(self, uid, expiry=None):
+            return {
+                "expiry": expiry,
+                "last_price": 2591000,  # 25910.00
+                "strikes": [
+                    {
+                        "strike": 2585000,
+                        "ce": {"instrument_id": 101, "last_trade_price": 19500, "top_bid_price": 19450, "top_ask_price": 19550},
+                        "pe": {"instrument_id": 102, "last_trade_price": 9500, "top_bid_price": 9450, "top_ask_price": 9550},
+                    },
+                    {
+                        "strike": 2590000,
+                        "ce": {"instrument_id": 201, "last_trade_price": 16000, "top_bid_price": 15950, "top_ask_price": 16050},
+                        "pe": {"instrument_id": 202, "last_trade_price": 12000, "top_bid_price": 11950, "top_ask_price": 12050},
+                    },
+                    {
+                        "strike": 2595000,
+                        "ce": {"instrument_id": 301, "last_trade_price": 13000, "top_bid_price": 12950, "top_ask_price": 13050},
+                        "pe": {"instrument_id": 302, "last_trade_price": 15000, "top_bid_price": 14950, "top_ask_price": 15050},
+                    },
+                ],
+            }
+
+        def get_instrument_by_id(self, iid):
+            syms = {
+                201: "NIFTY15DEC26C25900",
+                202: "NIFTY15DEC26P25900",
+                301: "NIFTY15DEC26C25950",
+                102: "NIFTY15DEC26P25850",
+            }
+            return {"id": iid, "symbol": syms[iid], "segment": "NFO", "lot_size": 65, "tick_size": "0.05", "freeze_quantity": 1755}
+
+    adapter.api = FakeOptionAPI()
+    atm_pe = adapter._resolve_option_contract_sync(10854, "PE", strike_offset_steps=0, min_dte_days=0)
+    assert atm_pe["symbol"] == "NIFTY15DEC26P25900"
+    assert atm_pe["ltp_inr"] == 120.0
+    otm_ce = adapter._resolve_option_contract_sync(10854, "CE", strike_offset_steps=1, min_dte_days=0)
+    assert otm_ce["symbol"] == "NIFTY15DEC26C25950"
+
+    async def _run():
+        broker = PaperBrokerAdapter(cfg)
+        broker.update_ltp(atm_pe["symbol"], 120.0)
+        engine = ExecutionEngine(cfg, broker)
+        t0 = datetime(2026, 12, 11, 10, 0, 0)
+        assert await engine.on_signal(
+            side="LONG",
+            prob=0.55,
+            now=t0,
+            qty_override=65,
+            trade_symbol=atm_pe["symbol"],
+            trade_segment="NFO",
+            trade_instrument_id=atm_pe["instrument_id"],
+            trade_tick_size_inr=0.05,
+            sl_pct_override=0.15,
+            target_pct_override=0.25,
+            be_trigger_override=0.12,
+            trail_step_override=0.08,
+            signal_direction="SHORT",
+        )
+        assert engine.position.sl_price == 102.0
+        assert engine.position.target_price == 150.0
+        # Spot ticks (id=10854) must be ignored for option SL/Target
+        await engine.on_tick(25900.0, t0 + timedelta(seconds=5), instrument_id=10854)
+        assert engine.state == BotState.IN_POSITION
+        # Option tick hitting SL=102.0 closes PE and records last_loss_side="SHORT"
+        await engine.on_tick(101.5, t0 + timedelta(seconds=10), instrument_id=atm_pe["instrument_id"])
+        assert engine.state == BotState.FLAT
+        assert engine.stats.last_loss_side == "SHORT"
+
+    asyncio.run(_run())
+    # Sanity check option overlay helper
+    df = _make_ohlcv(80)
+    p_l = pd.Series(0.0, index=df.index)
+    p_l.iloc[60] = 0.9
+    spot_rep = simulate_on_scored_bars(df, p_l, pd.Series(0.0, index=df.index), BotConfig(min_signal_prob=0.8))
+    overlay = simulate_spot_to_option_overlay(spot_rep, cfg)
+    assert overlay["trades"] == spot_rep.total_trades
 

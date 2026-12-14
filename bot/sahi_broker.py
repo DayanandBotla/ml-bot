@@ -114,6 +114,40 @@ class BrokerAdapter(ABC):
         """Fetch recent closed OHLCV candles for indicator warm-up."""
         return pd.DataFrame()
 
+    async def resolve_signal_instrument(self, symbol_or_name: str, segment: Optional[str] = None) -> dict:
+        """Resolve an underlying index/equity signal instrument (id, symbol, segment)."""
+        return {
+            "id": self.cfg.signal_instrument_id or 999900,
+            "symbol": symbol_or_name,
+            "segment": segment or self.cfg.signal_exchange_segment,
+            "instrument_type": "IDX",
+        }
+
+    async def resolve_option_contract(
+        self,
+        underlying_id: int,
+        option_type: str,
+        strike_offset_steps: int = 0,
+        min_dte_days: int = 0,
+    ) -> dict:
+        """Resolve nearest eligible CE/PE option contract from option chain."""
+        opt = option_type.upper()
+        return {
+            "instrument_id": 999999 if opt == "CE" else 999998,
+            "symbol": f"NIFTY_DEMO_{opt}",
+            "exchange_segment": "NFO",
+            "lot_size": self.cfg.lot_size or 65,
+            "tick_size_inr": self.cfg.tick_size_inr or 0.05,
+            "freeze_quantity": self.cfg.freeze_quantity or 1755,
+            "strike_inr": 25000.0,
+            "expiry": "",
+            "option_type": opt,
+            "ltp_inr": float(self.cfg.qty and 150.0),
+            "spread_pct": 0.001,
+            "delta": 0.5 if opt == "CE" else -0.5,
+            "iv": 13.5,
+        }
+
 
 # ---------------------------------------------------------------------------
 # Paper / Simulator Broker Adapter
@@ -204,6 +238,26 @@ class PaperBrokerAdapter(BrokerAdapter):
             return await self.sahi_reader.get_historical_candles(instrument_id, timeframe_minutes, bars=bars)
         return pd.DataFrame()
 
+    async def resolve_signal_instrument(self, symbol_or_name: str, segment: Optional[str] = None) -> dict:
+        if self.sahi_reader is not None:
+            return await self.sahi_reader.resolve_signal_instrument(symbol_or_name, segment=segment)
+        return await super().resolve_signal_instrument(symbol_or_name, segment=segment)
+
+    async def resolve_option_contract(
+        self,
+        underlying_id: int,
+        option_type: str,
+        strike_offset_steps: int = 0,
+        min_dte_days: int = 0,
+    ) -> dict:
+        if self.sahi_reader is not None:
+            return await self.sahi_reader.resolve_option_contract(
+                underlying_id, option_type, strike_offset_steps=strike_offset_steps, min_dte_days=min_dte_days
+            )
+        return await super().resolve_option_contract(
+            underlying_id, option_type, strike_offset_steps=strike_offset_steps, min_dte_days=min_dte_days
+        )
+
 
 # ---------------------------------------------------------------------------
 # Live Sahi Broker Adapter (Official `sahiapi` Python SDK)
@@ -237,15 +291,22 @@ class SahiBrokerAdapter(BrokerAdapter):
             return str(resp["order_id"])
         raise RuntimeError(f"Sahi place_order response missing order_ids: {resp}")
 
-    def _validate_order_qty(self, qty: int) -> None:
+    def _validate_order_qty(
+        self,
+        qty: int,
+        symbol: Optional[str] = None,
+        lot_size: Optional[int] = None,
+        freeze_quantity: Optional[int] = None,
+    ) -> None:
+        sym = symbol or self.cfg.symbol
+        lot = lot_size if lot_size is not None else self.cfg.lot_size
+        frz = freeze_quantity if freeze_quantity is not None else self.cfg.freeze_quantity
         if qty <= 0:
             raise ValueError(f"Order qty must be positive, got {qty}")
-        if self.cfg.lot_size > 1 and qty % self.cfg.lot_size != 0:
-            raise ValueError(f"Order qty={qty} must be a multiple of lot_size={self.cfg.lot_size} for {self.cfg.symbol}")
-        if self.cfg.freeze_quantity > 0 and qty > self.cfg.freeze_quantity:
-            raise ValueError(
-                f"Order qty={qty} exceeds freeze_quantity={self.cfg.freeze_quantity} for {self.cfg.symbol}"
-            )
+        if lot > 1 and qty % lot != 0:
+            raise ValueError(f"Order qty={qty} must be a multiple of lot_size={lot} for {sym}")
+        if frz > 0 and qty > frz:
+            raise ValueError(f"Order qty={qty} exceeds freeze_quantity={frz} for {sym}")
 
     def _resolve_fill_details(self, order_id: str, detail: Optional[dict] = None) -> tuple[int, float]:
         """Extract (filled_qty, avg_fill_price_inr) from trades list or order detail."""
@@ -278,6 +339,20 @@ class SahiBrokerAdapter(BrokerAdapter):
         self.api = SahiAPI.from_credentials(**kwargs)
         profile = self.api.get_profile()
         log.info("Sahi authenticated successfully: %s", profile.get("name") or profile.get("user_id", "OK"))
+
+        if self.cfg.signal_underlying_mode:
+            sig_info = self._resolve_signal_instrument_sync(self.cfg.signal_symbol, self.cfg.signal_exchange_segment)
+            self.cfg.signal_instrument_id = int(sig_info["id"])
+            return {
+                "broker": "SAHI",
+                "profile": profile.get("user_id", ""),
+                "symbol": sig_info["symbol"],
+                "exchange_segment": sig_info["segment"],
+                "instrument_id": self.cfg.signal_instrument_id,
+                "lot_size": self.cfg.lot_size,
+                "tick_size_inr": self.cfg.tick_size_inr,
+                "freeze_quantity": self.cfg.freeze_quantity,
+            }
 
         matches = self.api.get_instruments_by_symbol(self.cfg.symbol, self.cfg.exchange_segment)
         if not matches:
@@ -324,7 +399,11 @@ class SahiBrokerAdapter(BrokerAdapter):
     ) -> MarketFillResult:
         from sahiapi import SahiAPI
 
-        self._validate_order_qty(qty)
+        # Skip global cfg lot/freeze rejection when trading a dynamically resolved option contract
+        if symbol == self.cfg.symbol:
+            self._validate_order_qty(qty)
+        elif qty <= 0:
+            raise ValueError(f"Order qty must be positive, got {qty}")
         txn = SahiAPI.TXN_TYPE_BUY if side == "LONG" else SahiAPI.TXN_TYPE_SELL
         resp = self.api.place_order(
             exchange_segment=exchange_segment,
@@ -393,7 +472,11 @@ class SahiBrokerAdapter(BrokerAdapter):
     ) -> str:
         from sahiapi import SahiAPI
 
-        self._validate_order_qty(qty)
+        # Skip global cfg lot/freeze rejection when trading a dynamically resolved option contract
+        if symbol == self.cfg.symbol:
+            self._validate_order_qty(qty)
+        elif qty <= 0:
+            raise ValueError(f"Order qty must be positive, got {qty}")
         txn = SahiAPI.TXN_TYPE_BUY if side == "LONG" else SahiAPI.TXN_TYPE_SELL
         trigger_paise = to_paise(trigger_price_inr, tick_size_inr)
 
@@ -522,15 +605,127 @@ class SahiBrokerAdapter(BrokerAdapter):
             return pd.DataFrame()
         return await asyncio.to_thread(self._get_historical_candles_sync, instrument_id, timeframe_minutes, bars)
 
-    def _search_sync(self, query: str, segment: Optional[str], limit: int) -> list[dict]:
+    def _ensure_instruments_cache_sync(self) -> list[dict]:
         today = now_ist().date()
         if (not self._instruments_cache or self._instruments_cache_day != today) and self.api is not None:
             self._instruments_cache = self.api.get_instruments(refresh=(self._instruments_cache_day is not None))
             self._instruments_cache_day = today
+        return self._instruments_cache
+
+    def _resolve_signal_instrument_sync(self, symbol_or_name: str, segment: Optional[str] = None) -> dict:
+        rows = self._ensure_instruments_cache_sync()
+        q = symbol_or_name.strip().upper()
+        seg = segment.strip().upper() if segment else None
+
+        exact_idx: list[dict] = []
+        exact_any: list[dict] = []
+        partial: list[dict] = []
+        for row in rows:
+            if seg and str(row.get("segment") or "").upper() != seg:
+                continue
+            sym = str(row.get("symbol") or "").strip().upper()
+            cname = str(row.get("company_name") or "").strip().upper()
+            itype = str(row.get("instrument_type") or "").upper()
+            if q == sym or q == cname:
+                (exact_idx if itype == "IDX" else exact_any).append(row)
+            elif q in sym or q in cname:
+                partial.append(row)
+
+        chosen = (exact_idx or exact_any or partial or [None])[0]
+        if chosen is None:
+            raise ValueError(f"Signal instrument '{symbol_or_name}' not found in Sahi scrip master (segment={seg}).")
+        return {
+            "id": int(chosen["id"]),
+            "symbol": chosen.get("symbol") or chosen.get("company_name") or symbol_or_name,
+            "segment": chosen["segment"],
+            "instrument_type": chosen.get("instrument_type") or "",
+        }
+
+    async def resolve_signal_instrument(self, symbol_or_name: str, segment: Optional[str] = None) -> dict:
+        if self.api is None:
+            return await super().resolve_signal_instrument(symbol_or_name, segment=segment)
+        return await asyncio.to_thread(self._resolve_signal_instrument_sync, symbol_or_name, segment)
+
+    def _resolve_option_contract_sync(
+        self,
+        underlying_id: int,
+        option_type: str,
+        strike_offset_steps: int = 0,
+        min_dte_days: int = 0,
+    ) -> dict:
+        opt = option_type.strip().upper()
+        if opt not in ("CE", "PE"):
+            raise ValueError(f"option_type must be 'CE' or 'PE', got {option_type!r}")
+
+        expiries_resp = self.api.get_option_expiries(underlying_id)
+        expiries = sorted(expiries_resp.get("expiries") or [])
+        min_date = (now_ist().date() + timedelta(days=max(0, min_dte_days))).isoformat()
+        eligible = [e for e in expiries if e >= min_date]
+        expiry = eligible[0] if eligible else (expiries[0] if expiries else None)
+        if not expiry:
+            raise RuntimeError(f"No option expiries found for underlying_id={underlying_id}")
+
+        chain = self.api.get_option_chain(underlying_id, expiry=expiry)
+        strikes = chain.get("strikes") or []
+        spot_paise = int(chain.get("last_price") or 0)
+        if not strikes or spot_paise <= 0:
+            raise RuntimeError(f"Empty option chain for underlying_id={underlying_id} expiry={expiry}")
+
+        atm_idx = min(range(len(strikes)), key=lambda i: abs(int(strikes[i]["strike"]) - spot_paise))
+        # Positive offset = OTM in both directions (higher strike for CE, lower strike for PE)
+        target_idx = atm_idx + strike_offset_steps if opt == "CE" else atm_idx - strike_offset_steps
+        target_idx = max(0, min(len(strikes) - 1, target_idx))
+
+        row = strikes[target_idx]
+        leg = row.get(opt.lower())
+        if not leg or not leg.get("instrument_id"):
+            raise RuntimeError(f"Missing {opt} leg at strike={row.get('strike')} expiry={expiry}")
+
+        inst_id = int(leg["instrument_id"])
+        meta = self.api.get_instrument_by_id(inst_id)
+        ltp_inr = from_paise(leg.get("last_trade_price"))
+        bid_inr = from_paise(leg.get("top_bid_price"))
+        ask_inr = from_paise(leg.get("top_ask_price"))
+        spread_pct = ((ask_inr - bid_inr) / ltp_inr) if (ltp_inr > 0 and bid_inr > 0 and ask_inr >= bid_inr) else None
+        greeks = leg.get("greeks") or {}
+
+        return {
+            "instrument_id": inst_id,
+            "symbol": meta["symbol"],
+            "exchange_segment": meta["segment"],
+            "lot_size": int(meta.get("lot_size") or 65),
+            "tick_size_inr": float(meta.get("tick_size") or "0.05"),
+            "freeze_quantity": int(meta.get("freeze_quantity") or 0),
+            "strike_inr": from_paise(row["strike"]),
+            "expiry": chain.get("expiry") or expiry,
+            "option_type": opt,
+            "ltp_inr": ltp_inr,
+            "spread_pct": spread_pct,
+            "delta": greeks.get("delta"),
+            "iv": leg.get("implied_volatility"),
+        }
+
+    async def resolve_option_contract(
+        self,
+        underlying_id: int,
+        option_type: str,
+        strike_offset_steps: int = 0,
+        min_dte_days: int = 0,
+    ) -> dict:
+        if self.api is None:
+            return await super().resolve_option_contract(
+                underlying_id, option_type, strike_offset_steps=strike_offset_steps, min_dte_days=min_dte_days
+            )
+        return await asyncio.to_thread(
+            self._resolve_option_contract_sync, underlying_id, option_type, strike_offset_steps, min_dte_days
+        )
+
+    def _search_sync(self, query: str, segment: Optional[str], limit: int) -> list[dict]:
+        rows = self._ensure_instruments_cache_sync()
         q = query.strip().upper()
         seg = segment.strip().upper() if segment else None
         out = []
-        for row in self._instruments_cache:
+        for row in rows:
             sym = str(row.get("symbol") or "").upper()
             if not sym:
                 continue
@@ -577,6 +772,9 @@ class SahiFeedRunner:
         on_spread: Optional[Callable[[float], None]] = None,
         on_error: Optional[Callable[[str], None]] = None,
         on_order_reconnect: Optional[Callable[[], Awaitable[None]]] = None,
+        on_instrument_tick: Optional[
+            Callable[[int, datetime, float, Optional[float], Optional[float]], Awaitable[None]]
+        ] = None,
     ):
         self.sahi = sahi_adapter
         self.loop = loop
@@ -586,17 +784,48 @@ class SahiFeedRunner:
         self.on_spread = on_spread
         self.on_error = on_error
         self.on_order_reconnect = on_order_reconnect
+        self.on_instrument_tick = on_instrument_tick
         self._stop_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._active_feed = None
+        self._subscribed_ids: set[int] = set()
+        self._sub_lock = threading.Lock()
 
     def start(self, instrument_id: int) -> None:
         self.stop()
+        with self._sub_lock:
+            self._subscribed_ids = {int(instrument_id)}
         self._stop_event.clear()
         self._thread = threading.Thread(
-            target=self._run_loop, args=(instrument_id,), name="sahi-ws-feed", daemon=True
+            target=self._run_loop, name="sahi-ws-feed", daemon=True
         )
         self._thread.start()
+
+    def subscribe_instrument(self, instrument_id: int) -> None:
+        iid = int(instrument_id)
+        if iid <= 0:
+            return
+        with self._sub_lock:
+            self._subscribed_ids.add(iid)
+            feed = self._active_feed
+        if feed is not None:
+            try:
+                feed.subscribe_depth([iid])
+            except Exception as exc:
+                log.warning("Dynamic subscribe_depth(%d) failed: %s", iid, exc)
+
+    def unsubscribe_instrument(self, instrument_id: int) -> None:
+        iid = int(instrument_id)
+        if iid <= 0:
+            return
+        with self._sub_lock:
+            self._subscribed_ids.discard(iid)
+            feed = self._active_feed
+        if feed is not None:
+            try:
+                feed.unsubscribe([iid])
+            except Exception as exc:
+                log.warning("Dynamic unsubscribe(%d) failed: %s", iid, exc)
 
     def stop(self) -> None:
         self._stop_event.set()
@@ -609,7 +838,7 @@ class SahiFeedRunner:
         if self._thread and self._thread.is_alive():
             self._thread.join(timeout=3.0)
 
-    def _run_loop(self, instrument_id: int) -> None:
+    def _run_loop(self) -> None:
         from sahiapi import SahiFeed, SahiFeedAuthExpiredException
 
         backoff = 2
@@ -625,14 +854,17 @@ class SahiFeedRunner:
                         ltp_paise = data.get("last_trade_price")
                         if ltp_paise is not None:
                             ltp_inr = from_paise(ltp_paise)
-                            if self.on_spread is not None:
-                                buys = data.get("best_buys") or []
-                                sells = data.get("best_sells") or []
-                                if buys and sells and ltp_inr > 0:
-                                    bid = from_paise(buys[0].get("price"))
-                                    ask = from_paise(sells[0].get("price"))
-                                    if bid > 0 and ask >= bid:
-                                        self.on_spread((ask - bid) / ltp_inr)
+                            inst_id = int(data.get("instrument_id") or 0)
+                            spread_pct: Optional[float] = None
+                            buys = data.get("best_buys") or []
+                            sells = data.get("best_sells") or []
+                            if buys and sells and ltp_inr > 0:
+                                bid = from_paise(buys[0].get("price"))
+                                ask = from_paise(sells[0].get("price"))
+                                if bid > 0 and ask >= bid:
+                                    spread_pct = (ask - bid) / ltp_inr
+                                    if self.on_spread is not None:
+                                        self.on_spread(spread_pct)
                             vol_today = data.get("volume_today")
                             ltt = data.get("last_trade_time")
                             if isinstance(ltt, (int, float)) and ltt > 0:
@@ -640,10 +872,17 @@ class SahiFeedRunner:
                                 ts = datetime.fromtimestamp(sec, tz=IST).replace(tzinfo=None)
                             else:
                                 ts = now_ist()
-                            asyncio.run_coroutine_threadsafe(
-                                self.on_tick(ts, ltp_inr, float(vol_today) if vol_today is not None else None),
-                                self.loop,
-                            )
+                            vol_f = float(vol_today) if vol_today is not None else None
+                            if self.on_instrument_tick is not None:
+                                asyncio.run_coroutine_threadsafe(
+                                    self.on_instrument_tick(inst_id, ts, ltp_inr, vol_f, spread_pct),
+                                    self.loop,
+                                )
+                            else:
+                                asyncio.run_coroutine_threadsafe(
+                                    self.on_tick(ts, ltp_inr, vol_f),
+                                    self.loop,
+                                )
                     elif t_type == "error":
                         msg = f"Sahi tick stream error: {data}"
                         log.error(msg)
@@ -659,7 +898,10 @@ class SahiFeedRunner:
                     if self.on_order_reconnect is not None:
                         asyncio.run_coroutine_threadsafe(self.on_order_reconnect(), self.loop)
 
-                feed.subscribe_depth([instrument_id], on_data_received=_handle_tick)
+                with self._sub_lock:
+                    ids = sorted(self._subscribed_ids)
+                if ids:
+                    feed.subscribe_depth(ids, on_data_received=_handle_tick)
                 feed.subscribe_order_updates(on_data_received=_handle_order, on_connect=_handle_order_connect)
                 self.on_status("CONNECTED")
                 backoff = 2
