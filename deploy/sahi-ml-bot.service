@@ -1,0 +1,19 @@
+# Copy to /etc/systemd/system/sahi-ml-bot.service on Ubuntu/Debian VPS
+# Replace <USER> and /opt/sahi_ml_intraday_bot with your actual VPS user/path.
+
+[Unit]
+Description=Sahi ML Intraday Bot (Nifty Spot -> CE/PE)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=<USER>
+WorkingDirectory=/opt/sahi_ml_intraday_bot
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/opt/sahi_ml_intraday_bot/.venv/bin/uvicorn bot.main:app --host 127.0.0.1 --port 8001
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

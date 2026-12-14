@@ -276,11 +276,13 @@
 
   <script>
     let cfgLoaded = false;
+    const BASE_PATH = window.location.pathname.replace(/\/+$/, "");
+    const apiUrl = path => `${BASE_PATH}${path.startsWith("/") ? path : "/" + path}`;
 
     async function callApi(url, body = null) {
       const opts = { method: "POST", headers: { "Content-Type": "application/json" } };
       if (body) opts.body = JSON.stringify(body);
-      const res = await fetch(url, opts);
+      const res = await fetch(apiUrl(url), opts);
       if (!res.ok) {
         const err = await res.json().catch(() => ({ detail: res.statusText }));
         alert(err.detail || "Request failed");
@@ -303,7 +305,7 @@
     async function searchScrip() {
       const q = document.getElementById("sym-search").value;
       const seg = document.getElementById("seg-filter").value;
-      const res = await fetch(`/api/sahi/instruments?q=${encodeURIComponent(q)}&segment=${encodeURIComponent(seg)}`);
+      const res = await fetch(apiUrl(`/api/sahi/instruments?q=${encodeURIComponent(q)}&segment=${encodeURIComponent(seg)}`));
       const data = await res.json();
       const box = document.getElementById("search-results");
       box.innerHTML = "";
@@ -498,7 +500,7 @@
 
     function connectWS() {
       const proto = location.protocol === "https:" ? "wss" : "ws";
-      const ws = new WebSocket(`${proto}://${location.host}/ws/live`);
+      const ws = new WebSocket(`${proto}://${location.host}${BASE_PATH}/ws/live`);
       ws.onopen = () => {
         document.getElementById("ws-badge").innerText = "WS LIVE";
         document.getElementById("ws-badge").style.color = "var(--green)";
@@ -511,7 +513,7 @@
       };
     }
 
-    fetch("/api/state").then(r => r.json()).then(render);
+    fetch(apiUrl("/api/state")).then(r => r.json()).then(render);
     connectWS();
   </script>
 </body>
