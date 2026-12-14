@@ -20,6 +20,7 @@ from bot.auth import AuthMiddleware
 from bot.candle_aggregator import LiveCandleAggregator
 from bot.config import PROJECT_ROOT, BotConfig, now_ist
 from bot.execution_engine import BotState, ExecutionEngine
+from bot.filter_context import build_filter_context, evaluate_context_filters, recrossed_ema9_since
 from bot.features import FEATURE_COLS, build_features, has_real_volume
 from bot.model_guard import validate_bundle
 from bot.notifier import Notifier
@@ -455,7 +456,10 @@ class BotRuntime:
         feat_df = build_features(closed_df)
         latest = feat_df[self.feature_cols].iloc[[-1]]
         full_row = feat_df[FEATURE_COLS].iloc[-1]
-        jr["features"] = features_json(full_row)
+        ctx_df = build_filter_context(closed_df)
+        ctx_row = ctx_df.iloc[-1].to_dict()
+        # journal model features AND filter context on every bar, so F-filters can be measured on paper data
+        jr["features"] = features_json({**full_row.to_dict(), **{f"ctx_{k}": v for k, v in ctx_row.items()}})
         if latest.isna().any().any():
             nan_cols = [c for c in self.feature_cols if pd.isna(latest[c].iloc[0])]
             self._jr_set(jr, "SKIPPED", f"NaN features {nan_cols}")
@@ -537,6 +541,17 @@ class BotRuntime:
             self.push_event("INFO", f"Signal FILTERED ({sig_side}): {decision.reason} [{decision.details}]")
             return
 
+        # Phase 2 context filters (F2/F4/F5/F7/F8), each behind its own flag, default OFF
+        bar_dt = closed_df.index[-1].to_pydatetime()
+        recrossed = None
+        if self.engine.stats.last_loss_side == sig_side:
+            recrossed = recrossed_ema9_since(ctx_df, self.engine.stats.last_loss_time, sig_side)
+        ok, why = evaluate_context_filters(sig_side, ctx_row, self.cfg, bar_dt, recrossed_ema9=recrossed)
+        if not ok:
+            self._jr_set(jr, "FILTERED", why)
+            self.push_event("INFO", f"Signal FILTERED ({sig_side}): {why}")
+            return
+
         if not self.cfg.signal_underlying_mode:
             qty_override = compute_position_qty(float(closed_df["close"].iloc[-1]), self.cfg)
             jr["qty"] = qty_override
@@ -571,6 +586,14 @@ class BotRuntime:
         jr["option_expiry"] = opt.get("expiry", "")
         jr["option_ltp"] = opt.get("ltp_inr", "")
         jr["option_spread_pct"] = "" if opt_spread is None else round(float(opt_spread), 5)
+        ok, why = evaluate_context_filters(
+            sig_side, None, self.cfg, closed_df.index[-1].to_pydatetime(),
+            option_ltp=float(opt.get("ltp_inr") or 0.0), option_spread_pct=opt_spread,
+        )
+        if not ok:  # F6
+            self._jr_set(jr, "FILTERED", why)
+            self.push_event("INFO", f"Signal FILTERED ({sig_side}->{opt.get('symbol')}): {why}")
+            return
         if self.cfg.enable_spread_filter and opt_spread is not None and opt_spread > self.cfg.max_spread_pct:
             self._jr_set(jr, "FILTERED", f"option spread {opt_spread:.2%}")
             self.push_event(

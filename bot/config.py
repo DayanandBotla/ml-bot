@@ -22,6 +22,11 @@ except ImportError:
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
 
+def _env_time(name: str, default: str) -> time:
+    hh, mm = os.getenv(name, default).strip().split(":")[:2]
+    return time(int(hh), int(mm))
+
+
 def _env_bool(name: str, default: bool) -> bool:
     val = os.getenv(name)
     if val is None:
@@ -121,6 +126,25 @@ class BotConfig:
     enforce_session_hours: bool = True
 
     # Phase 2 Signal Quality & Anti-FOMO Filters (toggled via flags for A/B testing)
+    # Phase 2 context filters F2/F4-F8 (bot/filter_context.py). ALL default OFF and UNMEASURED: enable one at a
+    # time only after a walk-forward test on real data shows better expectancy after costs.
+    enable_extension_filter: bool = field(default_factory=lambda: _env_bool("ENABLE_EXTENSION_FILTER", False))  # F2
+    max_ret5_atr: float = field(default_factory=lambda: float(os.getenv("MAX_RET5_ATR", "1.5")))
+    enable_ema9_recross_guard: bool = field(default_factory=lambda: _env_bool("ENABLE_EMA9_RECROSS_GUARD", False))  # F4
+    enable_chop_filter: bool = field(default_factory=lambda: _env_bool("ENABLE_CHOP_FILTER", False))  # F5
+    min_efficiency_ratio: float = field(default_factory=lambda: float(os.getenv("MIN_EFFICIENCY_RATIO", "0.30")))
+    min_atr_pctile: float = field(default_factory=lambda: float(os.getenv("MIN_ATR_PCTILE", "0.20")))
+    enable_option_quality_filter: bool = field(default_factory=lambda: _env_bool("ENABLE_OPTION_QUALITY_FILTER", False))  # F6
+    max_option_spread_pct: float = field(default_factory=lambda: float(os.getenv("MAX_OPTION_SPREAD_PCT", "0.005")))
+    min_option_premium: float = field(default_factory=lambda: float(os.getenv("MIN_OPTION_PREMIUM", "60")))
+    enable_time_window_filter: bool = field(default_factory=lambda: _env_bool("ENABLE_TIME_WINDOW_FILTER", False))  # F7
+    filter_window_start: time = field(default_factory=lambda: _env_time("FILTER_WINDOW_START", "09:45"))
+    filter_window_end: time = field(default_factory=lambda: _env_time("FILTER_WINDOW_END", "14:15"))
+    enable_gap_expiry_filter: bool = field(default_factory=lambda: _env_bool("ENABLE_GAP_EXPIRY_FILTER", False))  # F8
+    gap_skip_pct: float = field(default_factory=lambda: float(os.getenv("GAP_SKIP_PCT", "0.006")))
+    gap_skip_until: time = field(default_factory=lambda: _env_time("GAP_SKIP_UNTIL", "10:15"))
+    expiry_weekday: int = field(default_factory=lambda: int(os.getenv("EXPIRY_WEEKDAY", "1")))  # Mon=0; NIFTY weekly = Tue
+    expiry_day_cutoff: time = field(default_factory=lambda: _env_time("EXPIRY_DAY_CUTOFF", "13:00"))
     enable_volume_filter: bool = field(default_factory=lambda: _env_bool("ENABLE_VOLUME_FILTER", False))
     min_vol_zscore: float = field(default_factory=lambda: float(os.getenv("MIN_VOL_ZSCORE", "-0.5")))
 
@@ -197,6 +221,14 @@ class BotConfig:
             "min_signal_prob": round(self.min_signal_prob, 4),
             "entry_threshold": round(self.entry_threshold(), 4),
             "expiry_day_policy": self.expiry_day_policy,
+            "context_filters": {
+                "F2_extension": self.enable_extension_filter,
+                "F4_ema9_recross": self.enable_ema9_recross_guard,
+                "F5_chop": self.enable_chop_filter,
+                "F6_option_quality": self.enable_option_quality_filter,
+                "F7_time_window": self.enable_time_window_filter,
+                "F8_gap_expiry": self.enable_gap_expiry_filter,
+            },
             "breakeven_prob": round(self.breakeven_prob(), 4),
             "enable_ev_gate": self.enable_ev_gate,
             "allow_short": self.allow_short,

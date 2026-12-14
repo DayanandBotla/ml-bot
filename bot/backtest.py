@@ -16,6 +16,7 @@ from sklearn.model_selection import TimeSeriesSplit
 from bot.config import BotConfig
 from bot.costs import OPTION_RATES, breakeven_stop_price, round_trip_costs, trade_costs_inr
 from bot.features import FEATURE_COLS, build_features, select_feature_cols
+from bot.filter_context import build_filter_context, evaluate_context_filters
 from bot.sahi_broker import from_paise, to_paise
 from bot.signal_filter import compute_position_qty, evaluate_signal_filters
 from bot.train_model import create_triple_barrier_labels, fit_calibrated_lgbm, purged_three_way
@@ -260,6 +261,8 @@ def simulate_on_scored_bars(
         raise ValueError("Cannot backtest on an empty DataFrame.")
 
     feat_df = build_features(df)
+    ctx_df = build_filter_context(df)
+    ctx_dist_ema9 = ctx_df["dist_ema9"].to_numpy(dtype=float)
     opens = df["open"].to_numpy(dtype=float)
     highs = df["high"].to_numpy(dtype=float)
     lows = df["low"].to_numpy(dtype=float)
@@ -455,6 +458,19 @@ def simulate_on_scored_bars(
             if not decision.allowed:
                 skipped[decision.reason] = skipped.get(decision.reason, 0) + 1
                 continue
+
+        # Phase 2 context filters (same function as live), evaluated on bar j close
+        recrossed = None
+        if guard.last_loss_side == sig_side and guard.last_loss_bar_idx is not None:
+            since = ctx_dist_ema9[guard.last_loss_bar_idx + 1 : j + 1]
+            recrossed = bool((since < 0).any()) if sig_side == "LONG" else bool((since > 0).any())
+        ok, why = evaluate_context_filters(
+            sig_side, ctx_df.iloc[j].to_dict(), cfg, timestamps[j], recrossed_ema9=recrossed
+        )
+        if not ok:
+            key = why.split(" ")[0] + " filter"
+            skipped[key] = skipped.get(key, 0) + 1
+            continue
 
         entry_fill = round(_apply_slippage(opens[j + 1], sig_side, cfg.slippage_and_cost_pct), 2)
         trade_qty = compute_position_qty(entry_fill, cfg)
