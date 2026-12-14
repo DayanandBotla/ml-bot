@@ -391,3 +391,34 @@ def test_engine_books_itemized_option_costs():
         assert 92.0 < eng.stats.trade_log[-1]["fees_inr"] < 94.0
 
     asyncio.run(_run())
+
+
+# ---------------------------------------------------------------- H1: exits match the label
+def test_spot_mode_exits_on_spot_levels_and_time_stop():
+    async def _run():
+        cfg = _cfg(sl_pct=0.002, target_pct=0.003, option_disaster_sl_pct=0.35, label_horizon_bars=12, timeframe_minutes=5)
+        broker = FakeLiveBroker(fill_price=150.0)
+        eng = ExecutionEngine(cfg, broker)
+        ok = await eng.on_signal(
+            "LONG", 0.9, T0, trade_symbol="OPT_CE", trade_segment="NFO", trade_instrument_id=7,
+            sl_pct_override=0.35, signal_direction="LONG", exit_mode="SPOT", spot_ref=25000.0,
+        )
+        assert ok
+        pos = eng.position
+        assert pos.spot_target == 25000.0 * 1.003 and pos.spot_sl == 25000.0 * 0.998
+        assert pos.sl_price == 97.5  # option disaster stop, not the premium target logic
+        await eng.on_tick(185.0, T0 + timedelta(minutes=1), instrument_id=7)  # +23% premium: no premium target in SPOT mode
+        assert eng.position is not None
+        await eng.on_underlying_tick(25080.0, T0 + timedelta(minutes=2))
+        assert eng.position is None and eng.stats.trade_log[-1]["reason"] == "SPOT_TARGET"
+
+        broker2 = FakeLiveBroker(fill_price=150.0)
+        eng2 = ExecutionEngine(cfg, broker2)
+        await eng2.on_signal("LONG", 0.9, T0, trade_symbol="OPT_PE", trade_segment="NFO", trade_instrument_id=8,
+                             sl_pct_override=0.35, signal_direction="SHORT", exit_mode="SPOT", spot_ref=25000.0)
+        await eng2.on_underlying_tick(25010.0, T0 + timedelta(minutes=30))
+        assert eng2.position is not None
+        await eng2.on_underlying_tick(25010.0, T0 + timedelta(minutes=60))  # 12 bars x 5 min
+        assert eng2.position is None and eng2.stats.trade_log[-1]["reason"] == "TIME_STOP"
+
+    asyncio.run(_run())

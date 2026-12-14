@@ -83,6 +83,7 @@ class BotRuntime:
         self._watchdog_task: Optional[asyncio.Task] = None
         self._active_option_id: int = 0
         self._next_relogin_mono: float = 0.0
+        self._last_spot: float = 0.0
         self.notifier = Notifier(prefix=f"ML-BOT {self.cfg.mode}")
 
     def push_event(self, level: str, message: str) -> None:
@@ -332,6 +333,10 @@ class BotRuntime:
                 self.feed_runner.unsubscribe_instrument(self._active_option_id)
             self._active_option_id = 0
 
+        if self.cfg.signal_underlying_mode and is_signal_tick and instrument_id > 0:
+            self._last_spot = ltp
+            await self.engine.on_underlying_tick(ltp, ts)
+
         closed_now = False
         if is_signal_tick:
             vol_delta = self.aggregator.compute_volume_delta(ts, volume_today, fallback_delta=0.0)
@@ -415,6 +420,7 @@ class BotRuntime:
             )
             return
 
+        spot_exits = self.cfg.exit_mode == "SPOT"
         opt_type = "CE" if sig_side == "LONG" else "PE"
         try:
             opt = await self.engine.broker.resolve_option_contract(
@@ -463,12 +469,14 @@ class BotRuntime:
             trade_segment=opt["exchange_segment"],
             trade_instrument_id=int(opt["instrument_id"]),
             trade_tick_size_inr=float(opt["tick_size_inr"]),
-            sl_pct_override=self.cfg.option_sl_pct,
+            sl_pct_override=self.cfg.option_disaster_sl_pct if spot_exits else self.cfg.option_sl_pct,
             target_pct_override=self.cfg.option_target_pct,
             be_trigger_override=self.cfg.option_breakeven_trigger_pct,
             trail_step_override=self.cfg.option_trail_step_pct,
             signal_direction=sig_side,
             ref_price=opt_ltp if opt_ltp > 0 else None,
+            exit_mode="SPOT" if spot_exits else "PREMIUM",
+            spot_ref=self._last_spot if self._last_spot > 0 else float(closed_df["close"].iloc[-1]),
         )
         if opened and int(opt["instrument_id"]) > 0:
             self._active_option_id = int(opt["instrument_id"])

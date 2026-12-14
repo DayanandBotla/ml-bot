@@ -239,10 +239,11 @@ def train_all(csv_path: str, horizon_bars: int = 12, include_short: bool = True)
 def main() -> None:
     parser = argparse.ArgumentParser(description="Train calibrated walk-forward LightGBM intraday models.")
     parser.add_argument("--csv", required=True, help="Path to historical OHLCV CSV (columns: datetime,open,high,low,close,volume)")
-    parser.add_argument("--horizon", type=int, default=12, help="Max bars to reach target before timeout (default: 12)")
+    parser.add_argument("--horizon", type=int, default=None, help="Max bars to reach target before timeout (default: LABEL_HORIZON_BARS)")
     parser.add_argument("--long-only", action="store_true", help="Train only the LONG model")
     args = parser.parse_args()
-    train_all(args.csv, horizon_bars=args.horizon, include_short=not args.long_only)
+    horizon = args.horizon if args.horizon is not None else BotConfig().label_horizon_bars
+    train_all(args.csv, horizon_bars=horizon, include_short=not args.long_only)
 
 
 if __name__ == "__main__":

@@ -61,6 +61,15 @@ class BotConfig:
     option_breakeven_trigger_pct: float = field(default_factory=lambda: float(os.getenv("OPTION_BREAKEVEN_TRIGGER_PCT", "0.12")))
     option_trail_step_pct: float = field(default_factory=lambda: float(os.getenv("OPTION_TRAIL_STEP_PCT", "0.08")))
 
+    # H1: exits must match what the model was trained to predict. EXIT_MODE=SPOT (default in spot->option mode)
+    # exits the option when NIFTY spot hits the label's +target_pct / -sl_pct levels or after LABEL_HORIZON_BARS
+    # bars (time stop). The broker-side option stop becomes a wider disaster stop (OPTION_DISASTER_SL_PCT).
+    # EXIT_MODE=PREMIUM keeps the old premium-based target/breakeven/trail exits.
+    exit_mode: str = field(default_factory=lambda: os.getenv("EXIT_MODE", "SPOT").upper())
+    option_disaster_sl_pct: float = field(default_factory=lambda: float(os.getenv("OPTION_DISASTER_SL_PCT", "0.35")))
+    label_horizon_bars: int = field(default_factory=lambda: int(os.getenv("LABEL_HORIZON_BARS", "12")))
+    enable_time_stop: bool = field(default_factory=lambda: _env_bool("ENABLE_TIME_STOP", True))
+
     # Candle & Model Parameters
     timeframe_minutes: int = field(default_factory=lambda: int(os.getenv("TIMEFRAME_MINUTES", "5")))
     min_history_bars: int = 60
@@ -178,4 +187,8 @@ class BotConfig:
             "signal_instrument_id": self.signal_instrument_id,
             "option_sl_pct": round(self.option_sl_pct, 4),
             "option_target_pct": round(self.option_target_pct, 4),
+            "exit_mode": self.exit_mode,
+            "option_disaster_sl_pct": round(self.option_disaster_sl_pct, 4),
+            "label_horizon_bars": self.label_horizon_bars,
+            "enable_time_stop": self.enable_time_stop,
         }

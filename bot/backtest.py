@@ -34,6 +34,7 @@ class BacktestPosition:
     highest_seen: float
     lowest_seen: float
     breakeven_locked: bool = False
+    entry_idx: int = 0
 
 
 @dataclass
@@ -275,6 +276,7 @@ def simulate_on_scored_bars(
         eval_arr = eval_mask.reindex(df.index, fill_value=False).to_numpy(dtype=bool)
 
     pos: Optional[BacktestPosition] = None
+    spot_exits = cfg.signal_underlying_mode and cfg.exit_mode == "SPOT"
     guard = DailyGuardState(day=dates[0])
     trades: list[dict] = []
     skipped: dict[str, int] = {}
@@ -350,6 +352,9 @@ def simulate_on_scored_bars(
                 _close_pos(opens[j], cur_ts, j, "FOLD_BOUNDARY_EXIT", apply_exit_slip=True)
             elif cfg.enforce_session_hours and cur_ts.time() >= cfg.force_square_off:
                 _close_pos(opens[j], cur_ts, j, "EOD_SQUARE_OFF", apply_exit_slip=True)
+            elif cfg.enable_time_stop and cfg.label_horizon_bars > 0 and j >= pos.entry_idx + cfg.label_horizon_bars:
+                # H1: same horizon as the triple-barrier label -> exit at the open after the last label bar
+                _close_pos(opens[j], cur_ts, j, "TIME_STOP", apply_exit_slip=True)
             else:
                 if pos.side == "LONG":
                     if lows[j] <= pos.sl_price:
@@ -362,7 +367,9 @@ def simulate_on_scored_bars(
                         pos.highest_seen = max(pos.highest_seen, highs[j])
                         pos.lowest_seen = min(pos.lowest_seen, lows[j])
                         gain_pct = (pos.highest_seen - pos.entry_price) / pos.entry_price
-                        if not pos.breakeven_locked and gain_pct >= cfg.breakeven_trigger_pct:
+                        if spot_exits:
+                            pass  # label has no breakeven/trail: SPOT exit mode does not use them live either
+                        elif not pos.breakeven_locked and gain_pct >= cfg.breakeven_trigger_pct:
                             new_sl = _snap(pos.entry_price * (1.0 + cfg.slippage_and_cost_pct), cfg.tick_size_inr)
                             if new_sl > pos.sl_price:
                                 pos.sl_price = new_sl
@@ -382,7 +389,9 @@ def simulate_on_scored_bars(
                         pos.highest_seen = max(pos.highest_seen, highs[j])
                         pos.lowest_seen = min(pos.lowest_seen, lows[j])
                         gain_pct = (pos.entry_price - pos.lowest_seen) / pos.entry_price
-                        if not pos.breakeven_locked and gain_pct >= cfg.breakeven_trigger_pct:
+                        if spot_exits:
+                            pass
+                        elif not pos.breakeven_locked and gain_pct >= cfg.breakeven_trigger_pct:
                             new_sl = _snap(pos.entry_price * (1.0 - cfg.slippage_and_cost_pct), cfg.tick_size_inr)
                             if new_sl < pos.sl_price:
                                 pos.sl_price = new_sl
@@ -459,6 +468,7 @@ def simulate_on_scored_bars(
             signal_prob=sig_prob,
             highest_seen=entry_fill,
             lowest_seen=entry_fill,
+            entry_idx=j + 1,
         )
 
     if pos is not None:
@@ -597,7 +607,7 @@ def run_chronological_split_backtest(
     *,
     train_until: str,
     test_from: str,
-    horizon_bars: int = 24,
+    horizon_bars: int = 12,
     source_csv: str = "",
 ) -> BacktestReport:
     """
@@ -823,7 +833,7 @@ def main() -> None:
     parser.add_argument("--sl-pct", type=float, default=None, help="Override SL_PCT (decimal, e.g. 0.004)")
     parser.add_argument("--target-pct", type=float, default=None, help="Override TARGET_PCT (decimal, e.g. 0.005)")
     parser.add_argument("--slippage", type=float, default=None, help="Override SLIPPAGE_AND_COST_PCT (decimal, e.g. 0.0001)")
-    parser.add_argument("--horizon", type=int, default=12, help="Triple-barrier horizon for walk-forward mode")
+    parser.add_argument("--horizon", type=int, default=None, help="Triple-barrier horizon and time stop in bars (default: LABEL_HORIZON_BARS)")
     parser.add_argument("--enable-volume-filter", action="store_true", help="Enable low-volume chop filter")
     parser.add_argument("--enable-trend-filter", action="store_true", help="Enable EMA spread trend-alignment filter")
     parser.add_argument("--enable-anti-fomo", action="store_true", help="Enable anti-FOMO extension and candle confirmation filter")
@@ -860,6 +870,10 @@ def main() -> None:
     if args.no_fees:
         cfg.brokerage_per_order_inr = 0.0
         cfg.cost_model = "NONE"
+
+    if args.horizon is not None:
+        cfg.label_horizon_bars = args.horizon
+    args.horizon = cfg.label_horizon_bars
 
     df = pd.read_csv(args.csv, parse_dates=["datetime"]).set_index("datetime").sort_index()
     required = {"open", "high", "low", "close", "volume"}

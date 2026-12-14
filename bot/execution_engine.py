@@ -6,7 +6,7 @@ import functools
 import logging
 import time
 from dataclasses import dataclass, field
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from enum import Enum
 from pathlib import Path
 from typing import Callable, Optional
@@ -65,6 +65,11 @@ class Position:
     last_sl_modify_monotonic: float = 0.0
     sl_breach_since_monotonic: float = 0.0
     last_sl_status_check_monotonic: float = 0.0
+    exit_mode: str = "PREMIUM"
+    spot_entry: float = 0.0
+    spot_sl: float = 0.0
+    spot_target: float = 0.0
+    time_stop_at: Optional[datetime] = None
 
 
 @dataclass
@@ -381,6 +386,8 @@ class ExecutionEngine:
         trail_step_override: Optional[float] = None,
         signal_direction: Optional[str] = None,
         ref_price: Optional[float] = None,
+        exit_mode: str = "PREMIUM",
+        spot_ref: Optional[float] = None,
     ) -> bool:
         async with self._lock:
             self._rollover_if_new_day(now)
@@ -486,6 +493,19 @@ class ExecutionEngine:
                 trail_step_pct=trail_step,
                 signal_direction=signal_direction or side,
             )
+            direction = signal_direction or side
+            if exit_mode == "SPOT" and spot_ref and spot_ref > 0:
+                pos = self.position
+                pos.exit_mode = "SPOT"
+                pos.spot_entry = float(spot_ref)
+                if direction == "LONG":
+                    pos.spot_sl = spot_ref * (1.0 - self.cfg.sl_pct)
+                    pos.spot_target = spot_ref * (1.0 + self.cfg.target_pct)
+                else:
+                    pos.spot_sl = spot_ref * (1.0 + self.cfg.sl_pct)
+                    pos.spot_target = spot_ref * (1.0 - self.cfg.target_pct)
+            if self.cfg.enable_time_stop and self.cfg.label_horizon_bars > 0:
+                self.position.time_stop_at = now + timedelta(minutes=self.cfg.label_horizon_bars * self.cfg.timeframe_minutes)
             self.state = BotState.IN_POSITION
             self.stats.trades_taken += 1
             self._emit(
@@ -605,6 +625,20 @@ class ExecutionEngine:
                 await self._close_position(ltp, now, reason="EOD_SQUARE_OFF")
                 return
 
+            if pos.time_stop_at is not None and now >= pos.time_stop_at:
+                await self._close_position(ltp, now, reason="TIME_STOP")
+                return
+
+            if pos.exit_mode == "SPOT":
+                # Exits are driven by spot levels (on_underlying_tick); the premium side only enforces the
+                # broker disaster stop.
+                breached = ltp <= pos.sl_price if pos.side == "LONG" else ltp >= pos.sl_price
+                if breached:
+                    await self._handle_sl_breach(pos, ltp, now)
+                else:
+                    pos.sl_breach_since_monotonic = 0.0
+                return
+
             now_mono = time.monotonic()
             be_trigger = pos.breakeven_trigger_pct if pos.breakeven_trigger_pct > 0 else self.cfg.breakeven_trigger_pct
             trail_step = pos.trail_step_pct if pos.trail_step_pct > 0 else self.cfg.trail_step_pct
@@ -649,6 +683,26 @@ class ExecutionEngine:
                     trail_sl = self._snap(pos.lowest_seen * (1.0 + trail_step), tick_sz)
                     if trail_sl < pos.sl_price and (now_mono - pos.last_sl_modify_monotonic) >= self.cfg.sl_modify_min_interval_sec:
                         await self._safe_modify_sl(pos, trail_sl, now_mono, tag="TRAIL_SL")
+
+    @_persisting
+    async def on_underlying_tick(self, spot: float, now: datetime) -> None:
+        """H1: spot-level exits matching the triple-barrier label (target / stop / time stop on the signal instrument)."""
+        async with self._lock:
+            pos = self.position
+            if pos is None or self.state != BotState.IN_POSITION or pos.exit_mode != "SPOT":
+                return
+            px = self.last_ltp or pos.entry_price
+            if self.cfg.enforce_session_hours and now.time() >= self.cfg.force_square_off:
+                await self._close_position(px, now, reason="EOD_SQUARE_OFF")
+                return
+            if pos.time_stop_at is not None and now >= pos.time_stop_at:
+                await self._close_position(px, now, reason="TIME_STOP")
+                return
+            up = (pos.signal_direction or pos.side) == "LONG"
+            if (up and spot >= pos.spot_target) or (not up and spot <= pos.spot_target):
+                await self._close_position(px, now, reason="SPOT_TARGET")
+            elif (up and spot <= pos.spot_sl) or (not up and spot >= pos.spot_sl):
+                await self._close_position(px, now, reason="SPOT_STOP")
 
     async def _handle_sl_breach(self, pos: Position, ltp: float, now: datetime) -> None:
         """
