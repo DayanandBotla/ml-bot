@@ -243,7 +243,11 @@ class BotRuntime:
                 # Close quiet forming candles on schedule even when no tick arrives in the new bar
                 flushed_df = self.aggregator.flush_if_due(ist_now)
                 if flushed_df is not None and len(flushed_df) >= self.cfg.min_history_bars:
-                    await self._score_closed_candle(flushed_df, ist_now)
+                    try:
+                        await self._score_closed_candle(flushed_df, ist_now)
+                    except Exception as exc:
+                        log.exception("Scoring failed")
+                        self.push_event("ERROR", f"Signal scoring failed for bar {flushed_df.index[-1]}: {exc!r}")
                     await self.broadcast_state(force=True)
 
                 # H13: a KILL_SWITCH that still holds a position keeps trying to flatten
@@ -275,6 +279,10 @@ class BotRuntime:
                         await self.broadcast_state(force=True)
         except asyncio.CancelledError:
             pass
+        except Exception as exc:
+            log.exception("Watchdog crashed")
+            self.push_event("ERROR", f"Watchdog crashed: {exc!r} -> restarting watchdog.")
+            self._watchdog_task = asyncio.create_task(self._watchdog_loop())
 
     async def on_instrument_tick(
         self,
@@ -314,7 +322,11 @@ class BotRuntime:
             closed_df = self.aggregator.add_tick(ts, ltp, vol_delta)
             closed_now = closed_df is not None and len(closed_df) >= self.cfg.min_history_bars
             if closed_now:
-                await self._score_closed_candle(closed_df, ts)
+                try:
+                    await self._score_closed_candle(closed_df, ts)
+                except Exception as exc:
+                    log.exception("Scoring failed")
+                    self.push_event("ERROR", f"Signal scoring failed for bar {closed_df.index[-1]}: {exc!r}")
 
         await self.broadcast_state(force=closed_now)
 

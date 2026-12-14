@@ -290,3 +290,26 @@ def test_restored_position_missing_at_broker_halts(tmp_path):
         assert eng2.state == BotState.KILL_SWITCH
 
     asyncio.run(_run())
+
+
+# ---------------------------------------------------------------- H7: handler errors are surfaced
+def test_feed_runner_surfaces_handler_exceptions():
+    from bot.sahi_broker import SahiFeedRunner
+
+    errors: list[str] = []
+
+    async def _run():
+        loop = asyncio.get_running_loop()
+
+        async def boom(*_a, **_k):
+            raise ValueError("model exploded")
+
+        runner = SahiFeedRunner(
+            sahi_adapter=None, loop=loop, on_tick=boom, on_order_update=boom,
+            on_status=lambda _s: None, on_error=errors.append,
+        )
+        await loop.run_in_executor(None, runner._submit, boom(), "Tick")
+        await asyncio.sleep(0.05)
+
+    asyncio.run(_run())
+    assert errors and "model exploded" in errors[0]

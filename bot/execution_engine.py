@@ -658,7 +658,11 @@ class ExecutionEngine:
         mono = time.monotonic()
         if pos.sl_breach_since_monotonic <= 0.0:
             pos.sl_breach_since_monotonic = mono
-        st = await self.broker.get_order_status(pos.sl_order_id)
+        try:
+            st = await self.broker.get_order_status(pos.sl_order_id)
+        except Exception as exc:
+            self._emit("WARN", f"SL status check failed during breach ({exc}).")
+            st = None
         if st and st.get("status") in ("COMPLETED", "COMPLETE", "TRADED", "FILLED"):
             exit_px = float(st.get("avg_price_inr") or pos.sl_price)
             await self._close_position(exit_px, now, reason="BROKER_SL_FILLED", sl_already_triggered=True)

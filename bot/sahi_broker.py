@@ -937,6 +937,25 @@ class SahiFeedRunner:
         self._subscribed_ids: set[int] = set()
         self._sub_lock = threading.Lock()
 
+    def _submit(self, coro, what: str) -> None:
+        """Schedule a coroutine on the main loop and surface any exception it raises (H7)."""
+        fut = asyncio.run_coroutine_threadsafe(coro, self.loop)
+
+        def _done(f) -> None:
+            try:
+                exc = f.exception()
+            except Exception as cb_exc:  # cancelled
+                exc = cb_exc
+            if exc is not None:
+                log.error("%s handler failed: %r", what, exc, exc_info=exc)
+                if self.on_error is not None:
+                    try:
+                        self.on_error(f"{what} handler failed: {exc!r}")
+                    except Exception:
+                        pass
+
+        fut.add_done_callback(_done)
+
     def start(self, instrument_id: int) -> None:
         self.stop()
         with self._sub_lock:
@@ -1020,15 +1039,9 @@ class SahiFeedRunner:
                                 ts = now_ist()
                             vol_f = float(vol_today) if vol_today is not None else None
                             if self.on_instrument_tick is not None:
-                                asyncio.run_coroutine_threadsafe(
-                                    self.on_instrument_tick(inst_id, ts, ltp_inr, vol_f, spread_pct),
-                                    self.loop,
-                                )
+                                self._submit(self.on_instrument_tick(inst_id, ts, ltp_inr, vol_f, spread_pct), "Tick")
                             else:
-                                asyncio.run_coroutine_threadsafe(
-                                    self.on_tick(ts, ltp_inr, vol_f),
-                                    self.loop,
-                                )
+                                self._submit(self.on_tick(ts, ltp_inr, vol_f), "Tick")
                     elif t_type == "error":
                         msg = f"Sahi tick stream error: {data}"
                         log.error(msg)
@@ -1036,13 +1049,13 @@ class SahiFeedRunner:
                             self.on_error(msg)
 
                 def _handle_order(order: dict, meta: dict):
-                    asyncio.run_coroutine_threadsafe(self.on_order_update(order), self.loop)
+                    self._submit(self.on_order_update(order), "Order update")
 
                 def _handle_order_connect():
                     self.on_status("CONNECTED")
                     log.info("Sahi order-update stream connected (reconciling open orders).")
                     if self.on_order_reconnect is not None:
-                        asyncio.run_coroutine_threadsafe(self.on_order_reconnect(), self.loop)
+                        self._submit(self.on_order_reconnect(), "Order reconcile")
 
                 with self._sub_lock:
                     ids = sorted(self._subscribed_ids)
