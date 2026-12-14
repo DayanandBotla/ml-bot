@@ -478,6 +478,17 @@ class BotRuntime:
 
         sig_side: Optional[str] = None
         sig_prob = 0.0
+        thr = self.cfg.entry_threshold()
+        long_hit = self.long_model is not None and self.last_long_prob >= thr
+        short_hit = self.cfg.allow_short and self.short_model is not None and self.last_short_prob >= thr
+        if long_hit and short_hit:
+            # M11: both models firing means the bar is ambiguous, not that LONG wins by default
+            self._jr_set(jr, "SKIPPED", "conflicting LONG and SHORT signals")
+            self.push_event(
+                "INFO",
+                f"Signal SKIPPED: conflicting LONG {self.last_long_prob:.1%} and SHORT {self.last_short_prob:.1%}",
+            )
+            return
         if self.long_model is not None and self.last_long_prob >= self.cfg.entry_threshold():
             sig_side = "LONG"
             sig_prob = self.last_long_prob

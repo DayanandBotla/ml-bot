@@ -571,3 +571,37 @@ def test_h11_signal_journal_writes_fixed_columns(tmp_path):
     rows = list(_csv.DictReader((tmp_path / "signals_paper_2026-12-14.csv").open()))
     assert len(rows) == 2 and list(rows[0].keys()) == FIELDS
     assert rows[0]["decision"] == "FILTERED" and rows[1]["decision"] == "NO_SIGNAL"
+
+
+def test_m11_conflicting_signals_do_not_trade(tmp_path):
+    from types import SimpleNamespace
+    from bot.main import BotRuntime
+    import numpy as np
+
+    rt = BotRuntime()
+    rt.cfg.mode = "SIMULATOR"
+    rt.cfg.allow_short = True
+    rt.cfg.min_signal_prob = 0.5
+    rt.cfg.enable_ev_gate = False
+    rt.signal_journal.logs_dir = tmp_path
+
+    class Always:
+        def predict_proba(self, X):
+            return np.array([[0.1, 0.9]])
+
+    rt.long_model = Always()
+    rt.short_model = Always()
+    called = []
+
+    async def on_signal(*a, **k):
+        called.append(a)
+        return True
+
+    rt.engine = SimpleNamespace(on_signal=on_signal, stats=SimpleNamespace(last_loss_time=None, last_loss_side=None))
+    idx = pd.date_range("2026-12-14 09:15", periods=80, freq="5min")
+    base = 24000 + np.cumsum(np.random.default_rng(1).normal(0, 5, len(idx)))
+    df = pd.DataFrame({"open": base, "high": base + 5, "low": base - 5, "close": base + 1, "volume": 0.0}, index=idx)
+    asyncio.run(rt._score_closed_candle(df, idx[-1].to_pydatetime()))
+    assert called == []
+    rows = list((tmp_path).glob("signals_*.csv"))
+    assert rows and "conflicting" in rows[0].read_text()
