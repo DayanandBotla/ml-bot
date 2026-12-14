@@ -352,6 +352,39 @@ class ExecutionEngine:
             )
             return True
 
+    async def _cancel_sl_confirmed(self, pos: Position) -> tuple[str, int, float]:
+        """
+        Cancel the broker stop and confirm it is dead before any market exit.
+        Returns (outcome, sl_filled_qty, sl_avg_price) with outcome in CANCELLED | FILLED | UNCONFIRMED.
+        """
+        last_exc: Optional[Exception] = None
+        for attempt in range(3):
+            try:
+                await self.broker.cancel_order(pos.sl_order_id)
+                last_exc = None
+            except Exception as exc:
+                last_exc = exc
+                self._emit("WARN", f"Cancel SL attempt {attempt + 1} failed ({exc}) — checking broker SL order state.")
+            if not self.broker.is_live:
+                return "CANCELLED", 0, 0.0
+            try:
+                st = await self.broker.get_order_status(pos.sl_order_id)
+            except Exception as st_exc:
+                self._emit("WARN", f"SL status check failed ({st_exc}).")
+                st = None
+            status = str((st or {}).get("status") or "").upper()
+            filled = int((st or {}).get("filled_qty") or 0)
+            avg = float((st or {}).get("avg_price_inr") or 0.0)
+            if status in ("COMPLETED", "COMPLETE", "TRADED", "FILLED"):
+                return "FILLED", filled or pos.qty, avg
+            if status in ("CANCELLED", "REJECTED"):
+                return "CANCELLED", filled, avg
+            if st is None and last_exc is None:
+                # Broker accepted the cancel but cannot report status: treat as unconfirmed only if cancel raised.
+                return "CANCELLED", 0, 0.0
+            await asyncio.sleep(0.3 * (attempt + 1))
+        return "UNCONFIRMED", 0, 0.0
+
     async def _emergency_exit(self, segment: str, symbol: str, exit_side: str, qty: int) -> bool:
         try:
             await self.broker.place_market_order_verified(
@@ -525,23 +558,27 @@ class ExecutionEngine:
 
         exit_side = "SHORT" if pos.side == "LONG" else "LONG"
         place_exit_order = not sl_already_triggered
+        exit_qty = pos.qty
+        sl_part_qty, sl_part_px = 0, 0.0
 
         if not sl_already_triggered and cancel_sl:
-            try:
-                await self.broker.cancel_order(pos.sl_order_id)
-            except Exception as exc:
-                self._emit("WARN", f"Cancel SL warning ({exc}) — checking broker SL order state.")
-                if self.broker.is_live:
-                    try:
-                        st = await self.broker.get_order_status(pos.sl_order_id)
-                        if st and st.get("status") in ("COMPLETED", "COMPLETE", "TRADED", "FILLED"):
-                            exit_price = float(st.get("avg_price_inr") or pos.sl_price)
-                            reason = "BROKER_SL_FILLED"
-                            place_exit_order = False
-                    except Exception as st_exc:
-                        self._emit("ERROR", f"SL status check failed ({st_exc}); aborting blind exit -> KILL SWITCH.")
-                        self.state = BotState.KILL_SWITCH
-                        return
+            outcome, sl_filled_qty, sl_avg_px = await self._cancel_sl_confirmed(pos)
+            if outcome == "UNCONFIRMED":
+                # C3: never sell while the stop may still be live -> that would double-exit into a short option.
+                self._emit(
+                    "ERROR",
+                    f"Exit ({reason}) deferred: SL {pos.sl_order_id} cancel NOT confirmed. Retrying; no market exit sent.",
+                )
+                self.state = BotState.KILL_SWITCH
+                return
+            if outcome == "FILLED" or sl_filled_qty >= pos.qty:
+                exit_price = sl_avg_px or pos.sl_price
+                reason = "BROKER_SL_FILLED"
+                place_exit_order = False
+            elif sl_filled_qty > 0:
+                sl_part_qty, sl_part_px = sl_filled_qty, (sl_avg_px or pos.sl_price)
+                exit_qty = pos.qty - sl_filled_qty
+                self._emit("WARN", f"SL {pos.sl_order_id} partially filled x{sl_filled_qty}; exiting remaining x{exit_qty}.")
 
         if place_exit_order:
             try:
@@ -549,14 +586,20 @@ class ExecutionEngine:
                     exchange_segment=pos.exchange_segment,
                     symbol=pos.symbol,
                     side=exit_side,
-                    qty=pos.qty,
+                    qty=exit_qty,
                     product=self.cfg.product,
                 )
                 if fill.filled_qty <= 0 or fill.fill_price_inr <= 0:
                     raise RuntimeError(f"Exit order returned invalid fill qty={fill.filled_qty} px={fill.fill_price_inr}")
+                if fill.filled_qty < exit_qty:
+                    raise RuntimeError(f"Exit order only filled x{fill.filled_qty} of x{exit_qty}")
                 exit_price = fill.fill_price_inr
+                if sl_part_qty > 0:
+                    exit_price = round((sl_part_qty * sl_part_px + exit_qty * exit_price) / pos.qty, 2)
             except Exception as exc:
                 self._emit("ERROR", f"CRITICAL: Market exit order FAILED ({exc})! Position stays tracked -> KILL SWITCH.")
+                if sl_part_qty > 0:
+                    pos.qty = exit_qty
                 self.state = BotState.KILL_SWITCH
                 return
 

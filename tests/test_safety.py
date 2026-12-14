@@ -183,3 +183,42 @@ def test_engine_protects_fill_with_missing_price():
         assert broker.sl_orders and broker.sl_orders[0]["trigger"] == 127.5
 
     asyncio.run(_run())
+
+
+# ---------------------------------------------------------------- C3: no double exit
+def test_unconfirmed_sl_cancel_never_sends_market_exit(monkeypatch):
+    async def _no_sleep(_):
+        return None
+
+    monkeypatch.setattr("bot.execution_engine.asyncio.sleep", _no_sleep)
+
+    async def _run():
+        broker = FakeLiveBroker(fill_price=100.0)
+        eng = ExecutionEngine(_cfg(), broker)
+        assert await eng.on_signal("LONG", 0.9, T0)
+        broker.cancel_failures = 10  # cancel keeps failing, SL stays OPEN
+        await eng.on_tick(126.0, T0 + timedelta(minutes=5))  # target 125
+        assert len(broker.market_orders) == 1  # entry only: no exit while SL may be live
+        assert eng.position is not None
+        assert eng.state == BotState.KILL_SWITCH
+
+    asyncio.run(_run())
+
+
+def test_partially_filled_sl_exits_only_remaining_qty():
+    async def _run():
+        broker = FakeLiveBroker(fill_price=100.0)
+        eng = ExecutionEngine(_cfg(qty=130), broker)
+        assert await eng.on_signal("LONG", 0.9, T0)
+
+        async def cancel(order_id):
+            broker.order_status[order_id] = {"order_id": order_id, "status": "CANCELLED", "filled_qty": 65, "avg_price_inr": 85.0}
+            return True
+
+        broker.cancel_order = cancel
+        await eng.trigger_kill_switch(T0 + timedelta(minutes=1))
+        assert broker.market_orders[-1]["qty"] == 65
+        assert eng.position is None
+        assert eng.stats.trade_log[-1]["exit"] == round((65 * 85.0 + 65 * 100.0) / 130, 2)
+
+    asyncio.run(_run())
