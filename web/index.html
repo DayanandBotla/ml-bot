@@ -209,10 +209,10 @@
         <div class="form-grid">
           <div class="field"><label>Min ML Confidence (%)</label><input id="cfg-prob" type="number" step="1" min="25" max="98" /></div>
           <div class="field"><label>Max Trades / Day</label><input id="cfg-max-trades" type="number" step="1" min="1" max="20" /></div>
-          <div class="field"><label>Stop Loss (%)</label><input id="cfg-sl" type="number" step="0.05" min="0.1" max="10" /></div>
-          <div class="field"><label>Target (%)</label><input id="cfg-tgt" type="number" step="0.05" min="0.1" max="20" /></div>
-          <div class="field"><label>Breakeven Lock (%)</label><input id="cfg-be" type="number" step="0.05" min="0.05" max="10" /></div>
-          <div class="field"><label>Trailing Step (%)</label><input id="cfg-trail" type="number" step="0.05" min="0.05" max="10" /></div>
+          <div class="field"><label>Option Premium SL (%)</label><input id="cfg-sl" type="number" step="1" min="2" max="60" /></div>
+          <div class="field"><label>Option Premium Target (%)</label><input id="cfg-tgt" type="number" step="1" min="2" max="200" /></div>
+          <div class="field"><label>Option Breakeven Trigger (%)</label><input id="cfg-be" type="number" step="1" min="1" max="100" /></div>
+          <div class="field"><label>Option Trailing Step (%)</label><input id="cfg-trail" type="number" step="1" min="1" max="100" /></div>
           <div class="field"><label>Daily Loss Cap (INR)</label><input id="cfg-loss" type="number" step="100" min="100" /></div>
           <div class="field"><label>Max Consec. Losses</label><input id="cfg-consec" type="number" step="1" min="1" max="10" /></div>
         </div>
@@ -292,10 +292,10 @@
     async function saveConfig() {
       await callApi("/api/config", {
         min_signal_prob: parseFloat(document.getElementById("cfg-prob").value) / 100.0,
-        sl_pct: parseFloat(document.getElementById("cfg-sl").value) / 100.0,
-        target_pct: parseFloat(document.getElementById("cfg-tgt").value) / 100.0,
-        breakeven_trigger_pct: parseFloat(document.getElementById("cfg-be").value) / 100.0,
-        trail_step_pct: parseFloat(document.getElementById("cfg-trail").value) / 100.0,
+        option_sl_pct: parseFloat(document.getElementById("cfg-sl").value) / 100.0,
+        option_target_pct: parseFloat(document.getElementById("cfg-tgt").value) / 100.0,
+        option_breakeven_trigger_pct: parseFloat(document.getElementById("cfg-be").value) / 100.0,
+        option_trail_step_pct: parseFloat(document.getElementById("cfg-trail").value) / 100.0,
         max_trades_per_day: parseInt(document.getElementById("cfg-max-trades").value, 10),
         max_daily_loss_inr: parseFloat(document.getElementById("cfg-loss").value),
         max_consecutive_losses: parseInt(document.getElementById("cfg-consec").value, 10),
@@ -453,10 +453,10 @@
       if (!cfgLoaded) {
         document.getElementById("cfg-prob").value = (d.config.min_signal_prob * 100).toFixed(0);
         document.getElementById("cfg-max-trades").value = d.config.max_trades_per_day;
-        document.getElementById("cfg-sl").value = (d.config.sl_pct * 100).toFixed(2);
-        document.getElementById("cfg-tgt").value = (d.config.target_pct * 100).toFixed(2);
-        document.getElementById("cfg-be").value = (d.config.breakeven_trigger_pct * 100).toFixed(2);
-        document.getElementById("cfg-trail").value = (d.config.trail_step_pct * 100).toFixed(2);
+        document.getElementById("cfg-sl").value = (d.config.option_sl_pct * 100).toFixed(0);
+        document.getElementById("cfg-tgt").value = (d.config.option_target_pct * 100).toFixed(0);
+        document.getElementById("cfg-be").value = (d.config.option_breakeven_trigger_pct * 100).toFixed(0);
+        document.getElementById("cfg-trail").value = (d.config.option_trail_step_pct * 100).toFixed(0);
         document.getElementById("cfg-loss").value = d.config.max_daily_loss_inr;
         document.getElementById("cfg-consec").value = d.config.max_consecutive_losses;
         cfgLoaded = true;

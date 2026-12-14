@@ -226,6 +226,8 @@ class BotConfig:
             "signal_instrument_id": self.signal_instrument_id,
             "option_sl_pct": round(self.option_sl_pct, 4),
             "option_target_pct": round(self.option_target_pct, 4),
+            "option_breakeven_trigger_pct": round(self.option_breakeven_trigger_pct, 4),
+            "option_trail_step_pct": round(self.option_trail_step_pct, 4),
             "exit_mode": self.exit_mode,
             "option_disaster_sl_pct": round(self.option_disaster_sl_pct, 4),
             "label_horizon_bars": self.label_horizon_bars,

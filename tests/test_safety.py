@@ -729,3 +729,15 @@ def test_m8_expiry_day_policy():
     assert _cfg(option_min_dte_days=0).effective_min_dte_days() == 1
     assert _cfg(option_min_dte_days=0, expiry_day_policy="ALLOW").effective_min_dte_days() == 0
     assert _cfg(option_min_dte_days=3).effective_min_dte_days() == 3
+
+
+def test_m9_label_params_cannot_be_changed_from_ui():
+    import pydantic
+    from bot.main import UpdateConfigRequest
+
+    with pytest.raises(pydantic.ValidationError):
+        UpdateConfigRequest(sl_pct=0.004)
+    with pytest.raises(pydantic.ValidationError):
+        UpdateConfigRequest(target_pct=0.01)
+    ok = UpdateConfigRequest(option_sl_pct=0.2, option_target_pct=0.3)
+    assert ok.model_dump(exclude_none=True) == {"option_sl_pct": 0.2, "option_target_pct": 0.3}

@@ -14,7 +14,7 @@ import joblib
 import pandas as pd
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.responses import HTMLResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from bot.auth import AuthMiddleware
 from bot.candle_aggregator import LiveCandleAggregator
@@ -37,11 +37,15 @@ log = logging.getLogger("main")
 
 
 class UpdateConfigRequest(BaseModel):
+    # M9: sl_pct / target_pct are the triple-barrier label parameters the model was trained on (and the SPOT
+    # exit levels). They are locked to .env and the model bundle; unknown fields are rejected, not ignored.
+    model_config = ConfigDict(extra="forbid")
+
     min_signal_prob: Optional[float] = Field(None, ge=0.25, le=0.98)
-    sl_pct: Optional[float] = Field(None, ge=0.001, le=0.10)
-    target_pct: Optional[float] = Field(None, ge=0.001, le=0.20)
-    breakeven_trigger_pct: Optional[float] = Field(None, ge=0.0005, le=0.10)
-    trail_step_pct: Optional[float] = Field(None, ge=0.0005, le=0.10)
+    option_sl_pct: Optional[float] = Field(None, ge=0.02, le=0.60)
+    option_target_pct: Optional[float] = Field(None, ge=0.02, le=2.0)
+    option_breakeven_trigger_pct: Optional[float] = Field(None, ge=0.01, le=1.0)
+    option_trail_step_pct: Optional[float] = Field(None, ge=0.01, le=1.0)
     max_trades_per_day: Optional[int] = Field(None, ge=1, le=20)
     max_daily_loss_inr: Optional[float] = Field(None, ge=100.0, le=500000.0)
     max_consecutive_losses: Optional[int] = Field(None, ge=1, le=10)
@@ -175,6 +179,7 @@ class BotRuntime:
             "max_trades_per_day": self.cfg.max_trades_per_day,
             "max_daily_loss_inr": self.cfg.max_daily_loss_inr,
             "max_consecutive_losses": self.cfg.max_consecutive_losses,
+            "option_sl_pct": self.cfg.option_sl_pct,
         }
         self.load_models()
 
@@ -779,6 +784,8 @@ async def update_config(req: UpdateConfigRequest):
             violations.append("max_daily_loss_inr above startup value")
         if "max_consecutive_losses" in updates and updates["max_consecutive_losses"] > lim.get("max_consecutive_losses", 0):
             violations.append("max_consecutive_losses above startup value")
+        if "option_sl_pct" in updates and updates["option_sl_pct"] > lim.get("option_sl_pct", 0.0):
+            violations.append("option_sl_pct above startup value")
         if updates.get("enforce_session_hours") is False:
             violations.append("session hours cannot be disabled in LIVE")
         if violations:
