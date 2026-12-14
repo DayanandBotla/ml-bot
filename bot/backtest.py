@@ -417,7 +417,13 @@ def simulate_on_scored_bars(
         sig_side: Optional[str] = None
         sig_prob = 0.0
 
-        if not np.isnan(lp) and lp >= cfg.entry_threshold():
+        long_hit = not np.isnan(lp) and lp >= cfg.entry_threshold()
+        short_hit = cfg.allow_short and not np.isnan(sp) and sp >= cfg.entry_threshold()
+        if long_hit and short_hit:
+            # M11: same rule as live -> an ambiguous bar is no trade
+            skipped["Conflicting LONG/SHORT signals"] = skipped.get("Conflicting LONG/SHORT signals", 0) + 1
+            continue
+        if long_hit:
             sig_side = "LONG"
             sig_prob = float(lp)
         elif cfg.allow_short and not np.isnan(sp) and sp >= cfg.entry_threshold():

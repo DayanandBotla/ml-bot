@@ -164,3 +164,48 @@ def test_option_overlay_is_path_dependent_and_scale_aware():
     assert endpoints["mapped_trades"][0]["pnl"] > 0                       # endpoints alone look like a win
     assert with_path["mapped_trades"][0]["reason"] == "OPTION_DISASTER_STOP"  # the -400pt dip hit the stop first
     assert with_path["mapped_trades"][0]["pnl"] < 0
+
+
+def _bt_frame(n=80):
+    import numpy as np
+    idx = pd.date_range("2026-12-14 09:15", periods=n, freq="5min")
+    base = 24000 + np.cumsum(np.random.default_rng(3).normal(0, 3, n))
+    return pd.DataFrame({"open": base, "high": base + 4, "low": base - 4, "close": base, "volume": 0.0}, index=idx)
+
+
+def _bt_cfg(**kw):
+    from bot.config import BotConfig
+    base = dict(mode="SIMULATOR", signal_underlying_mode=False, cost_model="NONE", enforce_session_hours=False,
+                min_signal_prob=0.5, enable_ev_gate=False, sl_pct=0.002, target_pct=0.003,
+                slippage_and_cost_pct=0.001, min_history_bars=30, enable_time_stop=False, allow_short=True,
+                breakeven_trigger_pct=0.5)
+    base.update(kw)
+    return BotConfig(**base)
+
+
+def test_m1_backtest_sl_exit_pays_slippage():
+    import numpy as np
+    from bot.backtest import simulate_on_scored_bars
+
+    df = _bt_frame()
+    j = 50
+    entry_open = df["open"].iloc[j + 1]
+    df.iloc[j + 2, df.columns.get_loc("low")] = entry_open * 0.99  # crash through the stop
+    lp = pd.Series(np.nan, index=df.index)
+    lp.iloc[j] = 0.99
+    sp = pd.Series(np.nan, index=df.index)
+    rep = simulate_on_scored_bars(df, lp, sp, _bt_cfg())
+    t = [t for t in rep.trades if t["reason"] == "SL_HIT"][0]
+    stop_px = min(t["final_sl"], df["open"].iloc[j + 2])
+    assert t["exit"] == round(stop_px * (1 - 0.001), 2)
+
+
+def test_m11_backtest_skips_conflicting_signals():
+    import numpy as np
+    from bot.backtest import simulate_on_scored_bars
+
+    df = _bt_frame()
+    both = pd.Series(np.nan, index=df.index)
+    both.iloc[50] = 0.9
+    rep = simulate_on_scored_bars(df, both, both.copy(), _bt_cfg())
+    assert rep.trades == []
