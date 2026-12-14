@@ -242,3 +242,51 @@ def test_kill_switch_keeps_retrying_flatten_until_closed():
         assert eng.stats.trade_log[-1]["reason"] == "KILL_SWITCH_FLATTEN"
 
     asyncio.run(_run())
+
+
+# ---------------------------------------------------------------- H6: restart restores risk state
+def test_restart_restores_daily_risk_state_and_open_position(tmp_path):
+    path = str(tmp_path / "state.json")
+    now = datetime.now().replace(hour=10, minute=0, second=0, microsecond=0)
+
+    async def _run():
+        cfg = _cfg(mode="PAPER", max_consecutive_losses=5)
+        from bot.sahi_broker import PaperBrokerAdapter
+
+        paper = PaperBrokerAdapter(cfg)
+        paper.update_ltp("NIFTY_TEST", 100.0)
+        eng = ExecutionEngine(cfg, paper, state_path=path)
+        assert await eng.on_signal("LONG", 0.9, now)
+        await eng.on_tick(80.0, now + timedelta(minutes=1))  # stop-out, loss booked
+        assert eng.stats.consecutive_losses == 1
+        paper.update_ltp("NIFTY_TEST", 100.0)
+        assert await eng.on_signal("LONG", 0.9, now + timedelta(minutes=20))
+
+        # "Crash": new engine from the same file
+        eng2 = ExecutionEngine(cfg, PaperBrokerAdapter(cfg), state_path=path)
+        assert eng2.restore(now + timedelta(minutes=21)) is True
+        assert eng2.stats.trades_taken == 2
+        assert eng2.stats.consecutive_losses == 1
+        assert eng2.stats.realized_pnl == eng.stats.realized_pnl
+        assert eng2.state == BotState.IN_POSITION
+        assert eng2.position.sl_order_id == eng.position.sl_order_id
+
+    asyncio.run(_run())
+
+
+def test_restored_position_missing_at_broker_halts(tmp_path):
+    path = str(tmp_path / "state.json")
+    now = datetime.now().replace(hour=10, minute=0, second=0, microsecond=0)
+
+    async def _run():
+        broker = FakeLiveBroker()
+        eng = ExecutionEngine(_cfg(), broker, state_path=path)
+        assert await eng.on_signal("LONG", 0.9, now)
+        broker2 = FakeLiveBroker()
+        broker2.order_status = {"SL-1": {"order_id": "SL-1", "status": "CANCELLED", "filled_qty": 0, "avg_price_inr": 0.0}}
+        eng2 = ExecutionEngine(_cfg(), broker2, state_path=path)
+        eng2.restore(now)
+        await eng2.reconcile_broker_state()
+        assert eng2.state == BotState.KILL_SWITCH
+
+    asyncio.run(_run())

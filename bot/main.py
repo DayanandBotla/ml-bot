@@ -159,7 +159,9 @@ class BotRuntime:
             self.cfg.mode = "SIMULATOR"
             broker = PaperBrokerAdapter(self.cfg, sahi_reader=None)
 
-        self.engine = ExecutionEngine(self.cfg, broker, event_sink=self.push_event)
+        state_path = str(Path(self.cfg.logs_dir) / f"engine_state_{self.cfg.mode.lower()}.json")
+        self.engine = ExecutionEngine(self.cfg, broker, event_sink=self.push_event, state_path=state_path)
+        self.engine.restore()
 
         try:
             self.broker_info = await broker.connect()
@@ -180,8 +182,12 @@ class BotRuntime:
                 )
             await self.engine.reconcile_broker_state()
         except Exception as exc:
-            self.push_event("ERROR", f"Broker connection error: {exc}. Falling back to PAUSED state.")
-            self.engine.state = BotState.PAUSED
+            if self.engine.position is None:
+                self.push_event("ERROR", f"Broker connection error: {exc}. Falling back to PAUSED state.")
+                self.engine.state = BotState.PAUSED
+            else:
+                self.push_event("ERROR", f"Broker connection error with a restored open position: {exc}. KILL SWITCH.")
+                self.engine.state = BotState.KILL_SWITCH
 
         await self.preload_warmup(broker)
 
@@ -200,6 +206,10 @@ class BotRuntime:
                 on_instrument_tick=self.on_instrument_tick,
             )
             self.feed_runner.start(feed_id)
+            pos = self.engine.position
+            if pos is not None and pos.instrument_id > 0 and pos.instrument_id != feed_id:
+                self._active_option_id = pos.instrument_id
+                self.feed_runner.subscribe_instrument(pos.instrument_id)
         else:
             self.feed_runner = SimulatorFeedRunner(
                 on_tick=self.on_tick,

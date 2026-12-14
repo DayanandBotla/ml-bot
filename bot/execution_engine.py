@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import csv
+import functools
 import logging
 import time
 from dataclasses import dataclass, field
@@ -11,9 +12,23 @@ from pathlib import Path
 from typing import Callable, Optional
 
 from bot.config import BotConfig, now_ist
+from bot.state_store import dump_state, load_state, rebuild_position, rebuild_stats
 from bot.sahi_broker import BrokerAdapter, MarketFillResult, OrderStateUnknown, PaperBrokerAdapter, from_paise, to_paise
 
 log = logging.getLogger("execution")
+
+
+def _persisting(fn):
+    """Persist engine state after every public transition (cheap no-op when nothing changed)."""
+
+    @functools.wraps(fn)
+    async def wrapper(self, *args, **kwargs):
+        try:
+            return await fn(self, *args, **kwargs)
+        finally:
+            self.persist()
+
+    return wrapper
 
 
 class BotState(str, Enum):
@@ -83,10 +98,13 @@ class ExecutionEngine:
         cfg: BotConfig,
         broker: BrokerAdapter,
         event_sink: Optional[Callable[[str, str], None]] = None,
+        state_path: Optional[str] = None,
     ):
         self.cfg = cfg
         self.broker = broker
         self.event_sink = event_sink
+        self.state_path = state_path
+        self._last_persist_key: Optional[tuple] = None
         self.state = BotState.FLAT
         self.position: Optional[Position] = None
         self.stats = DailyStats()
@@ -104,6 +122,78 @@ class ExecutionEngine:
             log.info(message)
         if self.event_sink:
             self.event_sink(level, message)
+
+    # ------------------------------------------------------------------ persistence (H6)
+    def _persist_key(self) -> tuple:
+        pos = self.position
+        st = self.stats
+        return (
+            self.state.value,
+            st.trading_day.isoformat(),
+            st.realized_pnl,
+            st.trades_taken,
+            st.consecutive_losses,
+            st.last_loss_time.isoformat() if st.last_loss_time else None,
+            len(st.trade_log),
+            None if pos is None else (pos.entry_order_id, pos.qty, pos.sl_price, pos.sl_order_id, pos.breakeven_locked),
+        )
+
+    def persist(self, force: bool = False) -> None:
+        if not self.state_path:
+            return
+        key = self._persist_key()
+        if not force and key == self._last_persist_key:
+            return
+        try:
+            dump_state(self.state_path, state=self.state.value, stats=self.stats, position=self.position)
+            self._last_persist_key = key
+        except Exception as exc:
+            log.error("State persist failed: %s", exc)
+            if self.event_sink:
+                self.event_sink("ERROR", f"State persist failed: {exc}")
+
+    def restore(self, now: Optional[datetime] = None) -> bool:
+        """Restore today's risk state and any open position from disk. Returns True if something was restored."""
+        if not self.state_path:
+            return False
+        data = load_state(self.state_path)
+        if not data:
+            return False
+        today = (now or now_ist()).date()
+        saved_state = str(data.get("state") or "FLAT")
+        pos_d = data.get("position")
+        restored = False
+        try:
+            stats = rebuild_stats(DailyStats, data.get("stats") or {})
+            if stats.trading_day == today:
+                self.stats = stats
+                restored = True
+            if pos_d:
+                self.position = rebuild_position(Position, pos_d)
+                restored = True
+        except Exception as exc:
+            self._emit("ERROR", f"State file unreadable ({exc}); starting in KILL_SWITCH for manual review.")
+            self.state = BotState.KILL_SWITCH
+            return False
+
+        if self.position is not None:
+            if self.position.entry_time.date() != today:
+                self._emit("ERROR", f"Restored a position from {self.position.entry_time.date()} (overnight) -> KILL SWITCH.")
+                self.state = BotState.KILL_SWITCH
+            else:
+                self.state = BotState.KILL_SWITCH if saved_state == "KILL_SWITCH" else BotState.IN_POSITION
+            self.last_ltp = self.position.entry_price
+            self._emit("WARN", f"Restored open position {self.position.symbol} x{self.position.qty} @ {self.position.entry_price:.2f} (SL {self.position.sl_price:.2f}).")
+        elif restored and saved_state in ("KILL_SWITCH", "PAUSED"):
+            self.state = BotState(saved_state)
+        if restored:
+            self._emit(
+                "WARN",
+                f"Restored state {self.state.value}: day PnL {self.stats.realized_pnl:+.2f}, trades {self.stats.trades_taken}, "
+                f"consecutive losses {self.stats.consecutive_losses}.",
+            )
+        self._last_persist_key = self._persist_key()
+        return restored
 
     def _snap(self, price_inr: float, tick_size_inr: Optional[float] = None) -> float:
         return from_paise(to_paise(price_inr, tick_size_inr or self.cfg.tick_size_inr))
@@ -124,6 +214,7 @@ class ExecutionEngine:
         if self.state != BotState.IN_POSITION and now.date() != self.stats.trading_day:
             self.stats = DailyStats(trading_day=now.date())
             self._emit("INFO", f"New trading day {now.date().isoformat()} -> DailyStats reset.")
+            self.persist()
 
     def _compute_fees_inr(self, entry_price: float, exit_price: float, qty: int) -> float:
         turnover = (entry_price + exit_price) * qty
@@ -154,6 +245,7 @@ class ExecutionEngine:
                 return False, f"Post-loss cooldown active ({rem}s remaining)"
         return True, "OK"
 
+    @_persisting
     async def arm(self) -> str:
         async with self._lock:
             if self.state == BotState.PAUSED:
@@ -167,6 +259,7 @@ class ExecutionEngine:
                 self._emit("INFO", "Bot ARMED -> Ready for disciplined ML signals.")
             return self.state.value
 
+    @_persisting
     async def pause(self) -> str:
         async with self._lock:
             if self.state == BotState.FLAT:
@@ -174,6 +267,7 @@ class ExecutionEngine:
                 self._emit("WARN", "Bot PAUSED -> New entries suspended.")
             return self.state.value
 
+    @_persisting
     async def trigger_kill_switch(self, now: Optional[datetime] = None) -> str:
         ts = now or now_ist()
         async with self._lock:
@@ -183,6 +277,7 @@ class ExecutionEngine:
             self._emit("ERROR", "EMERGENCY KILL SWITCH ACTIVATED -> All positions closed & entries locked.")
             return self.state.value
 
+    @_persisting
     async def retry_flatten(self, now: Optional[datetime] = None) -> bool:
         """
         H13: a KILL_SWITCH with a position still tracked (exit failed or SL cancel unconfirmed) keeps trying
@@ -210,6 +305,7 @@ class ExecutionEngine:
             self._flatten_backoff_sec = min(self._flatten_backoff_sec * 2.0, 60.0)
             return False
 
+    @_persisting
     async def reset_kill_switch(self) -> str:
         async with self._lock:
             if self.state == BotState.KILL_SWITCH and self.position is None:
@@ -220,6 +316,7 @@ class ExecutionEngine:
                 self._emit("WARN", "Kill switch reset -> Bot placed in PAUSED state. Arm manually when ready.")
             return self.state.value
 
+    @_persisting
     async def reconcile_broker_state(self) -> None:
         """Reconcile in-memory state against live broker positions and orders (startup / WS reconnect)."""
         async with self._lock:
@@ -251,7 +348,20 @@ class ExecutionEngine:
                     await self._close_position(
                         exit_px, now_ist(), reason="BROKER_SL_FILLED", sl_already_triggered=True
                     )
+                    return
+                held = [
+                    p for p in open_positions
+                    if str(p.get("symbol") or "").upper() == self.position.symbol.upper() and int(p.get("net_qty") or 0) != 0
+                ]
+                if not held:
+                    self.state = BotState.KILL_SWITCH
+                    self._emit(
+                        "ERROR",
+                        f"Tracked position {self.position.symbol} is NOT open at the broker and its SL is not filled "
+                        f"({(st or {}).get('status')}) -> KILL SWITCH. Reconcile manually.",
+                    )
 
+    @_persisting
     async def on_signal(
         self,
         side: str,
@@ -442,6 +552,7 @@ class ExecutionEngine:
             return MarketFillResult(order_id=exc.order_id or "UNKNOWN", fill_price_inr=from_paise(avg_paise), filled_qty=net)
         return None
 
+    @_persisting
     async def on_broker_order_update(self, order: dict) -> None:
         async with self._lock:
             pos = self.position
@@ -468,6 +579,7 @@ class ExecutionEngine:
             elif status in ("OPENPARTIAL", "PARTIALFILLED"):
                 self._emit("WARN", f"Broker SL order {oid} partial update: status={status} filled={order.get('filled_qty')}")
 
+    @_persisting
     async def on_tick(self, ltp: float, now: datetime, instrument_id: Optional[int] = None) -> None:
         async with self._lock:
             self._rollover_if_new_day(now)
