@@ -16,6 +16,7 @@ from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field
 
+from bot.auth import AuthMiddleware
 from bot.candle_aggregator import LiveCandleAggregator
 from bot.config import PROJECT_ROOT, BotConfig, now_ist
 from bot.execution_engine import BotState, ExecutionEngine
@@ -131,6 +132,21 @@ class BotRuntime:
                 self.push_event("WARN", f"Historical warm-up fetch skipped ({exc}); collecting live bars.")
 
     async def startup(self) -> None:
+        if self.cfg.mode == "LIVE" and not self.cfg.live_confirmed:
+            self.push_event(
+                "ERROR",
+                "BOT_MODE=LIVE but BOT_CONFIRM_LIVE is not set to I_UNDERSTAND_REAL_ORDERS -> running in PAPER mode.",
+            )
+            self.cfg.mode = "PAPER"
+        if self.cfg.mode not in ("LIVE", "PAPER", "SIMULATOR"):
+            self.push_event("ERROR", f"Unknown BOT_MODE={self.cfg.mode!r} -> running in PAPER mode.")
+            self.cfg.mode = "PAPER"
+        self._live_limits = {
+            "min_signal_prob": self.cfg.min_signal_prob,
+            "max_trades_per_day": self.cfg.max_trades_per_day,
+            "max_daily_loss_inr": self.cfg.max_daily_loss_inr,
+            "max_consecutive_losses": self.cfg.max_consecutive_losses,
+        }
         self.load_models()
 
         if self.cfg.mode == "LIVE":
@@ -503,6 +519,12 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="Sahi ML Intraday Bot", lifespan=lifespan)
+app.add_middleware(
+    AuthMiddleware,
+    username=runtime.cfg.ui_username,
+    password=runtime.cfg.ui_password,
+    allow_no_auth=runtime.cfg.allow_no_auth,
+)
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -563,6 +585,22 @@ async def update_config(req: UpdateConfigRequest):
     if runtime.engine.state == BotState.IN_POSITION:
         raise HTTPException(status_code=409, detail="Cannot edit risk parameters while in an open position.")
     updates = req.model_dump(exclude_none=True)
+    if runtime.cfg.mode == "LIVE":
+        # In LIVE the dashboard may only tighten risk relative to the values the process started with.
+        lim = getattr(runtime, "_live_limits", {})
+        violations = []
+        if "min_signal_prob" in updates and updates["min_signal_prob"] < lim.get("min_signal_prob", 0.0):
+            violations.append("min_signal_prob below startup value")
+        if "max_trades_per_day" in updates and updates["max_trades_per_day"] > lim.get("max_trades_per_day", 0):
+            violations.append("max_trades_per_day above startup value")
+        if "max_daily_loss_inr" in updates and updates["max_daily_loss_inr"] > lim.get("max_daily_loss_inr", 0.0):
+            violations.append("max_daily_loss_inr above startup value")
+        if "max_consecutive_losses" in updates and updates["max_consecutive_losses"] > lim.get("max_consecutive_losses", 0):
+            violations.append("max_consecutive_losses above startup value")
+        if updates.get("enforce_session_hours") is False:
+            violations.append("session hours cannot be disabled in LIVE")
+        if violations:
+            raise HTTPException(status_code=422, detail="LIVE mode only allows tightening risk: " + "; ".join(violations))
     for k, v in updates.items():
         setattr(runtime.cfg, k, v)
     runtime.push_event("INFO", f"Updated discipline config: {updates}")

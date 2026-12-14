@@ -32,7 +32,7 @@ def _env_bool(name: str, default: bool) -> bool:
 @dataclass
 class BotConfig:
     # Execution Mode: "SIMULATOR", "PAPER", or "LIVE"
-    mode: str = field(default_factory=lambda: os.getenv("BOT_MODE", "SIMULATOR").upper())
+    mode: str = field(default_factory=lambda: os.getenv("BOT_MODE", "PAPER").upper())
 
     # Sahi Credentials
     sahi_key_id: str = field(default_factory=lambda: os.getenv("SAHI_KEY_ID", ""))
@@ -128,6 +128,14 @@ class BotConfig:
     # Server
     ui_host: str = field(default_factory=lambda: os.getenv("UI_HOST", "127.0.0.1"))
     ui_port: int = field(default_factory=lambda: int(os.getenv("UI_PORT", "8000")))
+
+    # Dashboard / control API authentication (C4). No password -> dashboard refuses every request
+    # unless BOT_ALLOW_NO_AUTH=true is set explicitly (local development only).
+    ui_username: str = field(default_factory=lambda: os.getenv("BOT_UI_USER", "admin"))
+    ui_password: str = field(default_factory=lambda: os.getenv("BOT_UI_PASSWORD", ""))
+    allow_no_auth: bool = field(default_factory=lambda: _env_bool("BOT_ALLOW_NO_AUTH", False))
+    # LIVE needs an explicit second switch so a typo in BOT_MODE can never place real orders.
+    live_confirmed: bool = field(default_factory=lambda: os.getenv("BOT_CONFIRM_LIVE", "") == "I_UNDERSTAND_REAL_ORDERS")
 
     def to_public_dict(self) -> dict:
         return {

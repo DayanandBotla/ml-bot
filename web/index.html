@@ -280,7 +280,7 @@
     const apiUrl = path => `${BASE_PATH}${path.startsWith("/") ? path : "/" + path}`;
 
     async function callApi(url, body = null) {
-      const opts = { method: "POST", headers: { "Content-Type": "application/json" } };
+      const opts = { method: "POST", credentials: "same-origin", headers: { "Content-Type": "application/json", "X-Requested-With": "mlbot" } };
       if (body) opts.body = JSON.stringify(body);
       const res = await fetch(apiUrl(url), opts);
       if (!res.ok) {
