@@ -13,11 +13,12 @@ def now_ist() -> datetime:
     """Return current wall-clock time in IST as a naive datetime matching market hours."""
     return datetime.now(IST).replace(tzinfo=None)
 
-try:
-    from dotenv import load_dotenv
-    load_dotenv()
-except ImportError:
-    pass
+if os.getenv("MLBOT_SKIP_DOTENV") != "1":  # tests set this so a deployed .env never leaks into them
+    try:
+        from dotenv import load_dotenv
+        load_dotenv()
+    except ImportError:
+        pass
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
@@ -178,7 +179,7 @@ class BotConfig:
     long_model_path: str = str(PROJECT_ROOT / "artifacts" / "lgbm_long.joblib")
     short_model_path: str = str(PROJECT_ROOT / "artifacts" / "lgbm_short.joblib")
     validation_report_path: str = str(PROJECT_ROOT / "artifacts" / "validation_report.json")
-    logs_dir: str = str(PROJECT_ROOT / "logs")
+    logs_dir: str = field(default_factory=lambda: os.getenv("BOT_LOGS_DIR", str(PROJECT_ROOT / "logs")))
 
     # Server
     ui_host: str = field(default_factory=lambda: os.getenv("UI_HOST", "127.0.0.1"))

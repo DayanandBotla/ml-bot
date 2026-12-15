@@ -1,5 +1,11 @@
 from __future__ import annotations
 
+import sys
+from pathlib import Path as _Path
+
+# Allow `python scripts/fetch_sahi_history.py` from the repo root without PYTHONPATH
+sys.path.insert(0, str(_Path(__file__).resolve().parent.parent))
+
 import argparse
 import json
 from datetime import datetime, timedelta

@@ -23,7 +23,7 @@ git checkout claude/project-thread-sxk1y2                           # after merg
 python3 -m venv .venv
 .venv/bin/pip install -U pip
 .venv/bin/pip install -r requirements.txt
-.venv/bin/python -m pytest -q                                        # must pass
+.venv/bin/python -m pytest -q    # must pass; tests ignore .env and write logs to a temp dir, so this is safe on a live install
 ```
 
 ## 2. Environment (`/opt/ml-bot/.env`, never committed)
