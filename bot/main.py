@@ -37,6 +37,11 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)s | %(
 log = logging.getLogger("main")
 
 
+# NSE cash/F&O continuous session; bars outside it are not built or scored in PAPER/LIVE
+MARKET_OPEN = dt_time(9, 15)
+MARKET_CLOSE = dt_time(15, 30)
+
+
 class UpdateConfigRequest(BaseModel):
     # M9: sl_pct / target_pct are the triple-barrier label parameters the model was trained on (and the SPOT
     # exit levels). They are locked to .env and the model bundle; unknown fields are rejected, not ignored.
@@ -194,6 +199,8 @@ class BotRuntime:
             self.cfg.mode = "SIMULATOR"
             broker = PaperBrokerAdapter(self.cfg, sahi_reader=None)
 
+        if self.cfg.mode in ("LIVE", "PAPER"):
+            self.aggregator.session = (MARKET_OPEN, MARKET_CLOSE)
         state_path = str(Path(self.cfg.logs_dir) / f"engine_state_{self.cfg.mode.lower()}.json")
         self.engine = ExecutionEngine(self.cfg, broker, event_sink=self.push_event, state_path=state_path)
         self.signal_journal = SignalJournal(self.cfg.logs_dir, self.cfg.mode)
@@ -873,6 +880,8 @@ async def select_instrument(req: SelectInstrumentRequest):
     runtime.aggregator = LiveCandleAggregator(
         timeframe_minutes=runtime.cfg.timeframe_minutes, flush_grace_sec=runtime.cfg.bar_flush_grace_sec
     )
+    if runtime.cfg.mode in ("LIVE", "PAPER"):
+        runtime.aggregator.session = (MARKET_OPEN, MARKET_CLOSE)
     await runtime.preload_warmup(runtime.engine.broker)
     if isinstance(runtime.feed_runner, SahiFeedRunner) and runtime.cfg.instrument_id > 0:
         runtime.feed_runner.start(runtime.cfg.instrument_id)
