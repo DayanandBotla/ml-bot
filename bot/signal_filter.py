@@ -23,6 +23,7 @@ def evaluate_signal_filters(
     last_loss_side: Optional[str] = None,
     spread_pct: Optional[float] = None,
     tick_age_sec: Optional[float] = None,
+    volume_valid: bool = True,
 ) -> FilterDecision:
     """
     Shared Phase 2 signal-quality, anti-FOMO, and no-trade filter gate.
@@ -53,7 +54,8 @@ def evaluate_signal_filters(
                 f"{details} bars_since_loss={bars_since_last_loss}/{cfg.min_bars_after_sl}",
             )
 
-    if cfg.enable_volume_filter and vol_z < cfg.min_vol_zscore:
+    # H9: on an index there is no traded volume; the z-score is constant, so the filter would be noise.
+    if cfg.enable_volume_filter and volume_valid and vol_z < cfg.min_vol_zscore:
         return FilterDecision(False, "Low-volume chop", details)
 
     if cfg.enable_trend_filter:
@@ -78,13 +80,58 @@ def evaluate_signal_filters(
 
 
 def compute_position_qty(entry_price: float, cfg: BotConfig) -> int:
-    """Compute stop-distance-aware lot-rounded quantity when dynamic sizing is enabled."""
+    """
+    Stop-distance-aware lot-rounded quantity when dynamic sizing is enabled.
+    M4: returns 0 (skip the trade) when even one lot would risk more than MAX_RISK_PER_TRADE_INR.
+    """
     if not cfg.enable_dynamic_sizing or entry_price <= 0 or cfg.sl_pct <= 0:
         return cfg.qty
     lot = max(1, cfg.lot_size)
     stop_dist_inr = max(cfg.tick_size_inr, entry_price * cfg.sl_pct)
     raw_lots = int(cfg.max_risk_per_trade_inr // (stop_dist_inr * lot))
-    qty = max(lot, raw_lots * lot)
+    if raw_lots < 1:
+        return 0
+    qty = raw_lots * lot
     if cfg.freeze_quantity > 0 and qty > cfg.freeze_quantity:
         qty = max(lot, (cfg.freeze_quantity // lot) * lot)
     return qty
+
+
+def option_risk_per_unit(cfg: BotConfig, option_ltp: float, spot: float, delta: float = 0.5) -> float:
+    """
+    M4: rupee loss per option unit if the trade is stopped out.
+    SPOT exit mode: the spot stop translated into premium via delta (the broker disaster stop is a backstop).
+    PREMIUM exit mode: the premium stop.
+    """
+    if cfg.exit_mode == "SPOT" and spot > 0:
+        return abs(delta) * spot * cfg.sl_pct
+    return option_ltp * cfg.option_sl_pct
+
+
+def option_qty_for_risk(
+    cfg: BotConfig, option_ltp: float, lot_size: int, freeze_qty: int, spot: float, delta: float = 0.5
+) -> tuple[int, float, str]:
+    """
+    M4: (qty, rupee_risk, reason). qty 0 means skip the trade; reason says why.
+    Lot size must come from the broker: there is no hard-coded fallback.
+    """
+    if lot_size <= 0:
+        return 0, 0.0, "lot size unknown"
+    if option_ltp <= 0:
+        return 0, 0.0, "option LTP unknown"
+    per_unit = max(0.05, option_risk_per_unit(cfg, option_ltp, spot, delta))
+    risk_per_lot = per_unit * lot_size
+    if cfg.enable_dynamic_sizing:
+        lots = int(cfg.max_risk_per_trade_inr // risk_per_lot)
+        if lots < 1:
+            return 0, risk_per_lot, (
+                f"one lot risks Rs{risk_per_lot:.0f} > MAX_RISK_PER_TRADE_INR Rs{cfg.max_risk_per_trade_inr:.0f}"
+            )
+        qty = lots * lot_size
+    else:
+        qty = max(lot_size, (cfg.qty // lot_size) * lot_size)
+    if freeze_qty > 0 and qty > freeze_qty:
+        qty = (freeze_qty // lot_size) * lot_size
+        if qty <= 0:
+            return 0, risk_per_lot, f"freeze qty {freeze_qty} < lot {lot_size}"
+    return qty, per_unit * qty, ""

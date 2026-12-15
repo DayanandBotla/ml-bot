@@ -14,10 +14,12 @@ import pandas as pd
 from sklearn.model_selection import TimeSeriesSplit
 
 from bot.config import BotConfig
-from bot.features import FEATURE_COLS, build_features
+from bot.costs import OPTION_RATES, breakeven_stop_price, round_trip_costs, trade_costs_inr
+from bot.features import FEATURE_COLS, build_features, select_feature_cols
+from bot.filter_context import build_filter_context, evaluate_context_filters
 from bot.sahi_broker import from_paise, to_paise
 from bot.signal_filter import compute_position_qty, evaluate_signal_filters
-from bot.train_model import create_triple_barrier_labels, fit_calibrated_lgbm
+from bot.train_model import create_triple_barrier_labels, fit_calibrated_lgbm, purged_three_way
 
 
 @dataclass
@@ -33,6 +35,7 @@ class BacktestPosition:
     highest_seen: float
     lowest_seen: float
     breakeven_locked: bool = False
+    entry_idx: int = 0
 
 
 @dataclass
@@ -63,7 +66,7 @@ class BacktestReport:
     target_pct: float
     slippage_and_cost_pct: float
     brokerage_per_order_inr: float
-    statutory_cost_pct: float
+    cost_model: str
     max_long_prob_pct: float
     max_short_prob_pct: float
     total_trades: int
@@ -109,8 +112,8 @@ def _can_open_trade(
         return False, "Daily kill switch active"
     if side == "SHORT" and not cfg.allow_short:
         return False, "SHORT disabled"
-    if prob < cfg.min_signal_prob:
-        return False, "Below probability threshold"
+    if prob < cfg.entry_threshold():
+        return False, "Below EV/probability threshold"
     if cfg.enforce_session_hours:
         t = entry_ts.time()
         if t < cfg.trade_start or t > cfg.no_new_entry_after:
@@ -205,14 +208,14 @@ def _compute_metrics(
         total_bars=int(len(df)),
         evaluated_bars=int(evaluated_bars),
         trading_days=len(all_days),
-        threshold_pct=round(cfg.min_signal_prob * 100.0, 2),
+        threshold_pct=round(cfg.entry_threshold() * 100.0, 2),
         allow_short=cfg.allow_short,
         qty=cfg.qty,
         sl_pct=round(cfg.sl_pct * 100.0, 3),
         target_pct=round(cfg.target_pct * 100.0, 3),
         slippage_and_cost_pct=round(cfg.slippage_and_cost_pct * 100.0, 4),
         brokerage_per_order_inr=round(cfg.brokerage_per_order_inr, 2),
-        statutory_cost_pct=round(cfg.statutory_cost_pct * 100.0, 4),
+        cost_model=cfg.cost_model,
         max_long_prob_pct=round(max_long_prob * 100.0, 2),
         max_short_prob_pct=round(max_short_prob * 100.0, 2),
         total_trades=total_trades,
@@ -258,6 +261,8 @@ def simulate_on_scored_bars(
         raise ValueError("Cannot backtest on an empty DataFrame.")
 
     feat_df = build_features(df)
+    ctx_df = build_filter_context(df)
+    ctx_dist_ema9 = ctx_df["dist_ema9"].to_numpy(dtype=float)
     opens = df["open"].to_numpy(dtype=float)
     highs = df["high"].to_numpy(dtype=float)
     lows = df["low"].to_numpy(dtype=float)
@@ -274,9 +279,14 @@ def simulate_on_scored_bars(
         eval_arr = eval_mask.reindex(df.index, fill_value=False).to_numpy(dtype=bool)
 
     pos: Optional[BacktestPosition] = None
+    spot_exits = cfg.signal_underlying_mode and cfg.exit_mode == "SPOT"
+    sim_cols = select_feature_cols(df)
     guard = DailyGuardState(day=dates[0])
     trades: list[dict] = []
     skipped: dict[str, int] = {}
+
+    cost_seg = "NFO" if cfg.signal_underlying_mode else cfg.exchange_segment
+    cost_sym = "NIFTYFUT" if cfg.signal_underlying_mode else cfg.symbol
 
     def _close_pos(exit_price: float, exit_ts: datetime, bar_idx: int, reason: str, apply_exit_slip: bool) -> None:
         nonlocal pos, guard
@@ -291,10 +301,9 @@ def simulate_on_scored_bars(
             else (pos.entry_price - fill_exit) * pos.qty
         )
         gross_pnl = round(gross_pnl, 2)
-        fees_inr = round(
-            (2.0 * cfg.brokerage_per_order_inr) + ((pos.entry_price + fill_exit) * pos.qty * cfg.statutory_cost_pct),
-            2,
-        )
+        # Spot index cannot be traded: in spot->option mode the spot leg is costed as index futures (closest
+        # tradable proxy); the option overlay applies option costs separately.
+        fees_inr = trade_costs_inr(cfg, pos.side, pos.entry_price, fill_exit, pos.qty, segment=cost_seg, symbol=cost_sym)
         pnl = round(gross_pnl - fees_inr, 2)
 
         if pos.entry_date == guard.day:
@@ -348,11 +357,14 @@ def simulate_on_scored_bars(
                 _close_pos(opens[j], cur_ts, j, "FOLD_BOUNDARY_EXIT", apply_exit_slip=True)
             elif cfg.enforce_session_hours and cur_ts.time() >= cfg.force_square_off:
                 _close_pos(opens[j], cur_ts, j, "EOD_SQUARE_OFF", apply_exit_slip=True)
+            elif cfg.enable_time_stop and cfg.label_horizon_bars > 0 and j >= pos.entry_idx + cfg.label_horizon_bars:
+                # H1: same horizon as the triple-barrier label -> exit at the open after the last label bar
+                _close_pos(opens[j], cur_ts, j, "TIME_STOP", apply_exit_slip=True)
             else:
                 if pos.side == "LONG":
                     if lows[j] <= pos.sl_price:
                         sl_fill = min(pos.sl_price, opens[j])
-                        _close_pos(sl_fill, cur_ts, j, "SL_HIT", apply_exit_slip=False)
+                        _close_pos(sl_fill, cur_ts, j, "SL_HIT", apply_exit_slip=True)
                     elif highs[j] >= pos.target_price:
                         tp_fill = max(pos.target_price, opens[j])
                         _close_pos(tp_fill, cur_ts, j, "TARGET_HIT", apply_exit_slip=True)
@@ -360,8 +372,10 @@ def simulate_on_scored_bars(
                         pos.highest_seen = max(pos.highest_seen, highs[j])
                         pos.lowest_seen = min(pos.lowest_seen, lows[j])
                         gain_pct = (pos.highest_seen - pos.entry_price) / pos.entry_price
-                        if not pos.breakeven_locked and gain_pct >= cfg.breakeven_trigger_pct:
-                            new_sl = _snap(pos.entry_price * (1.0 + cfg.slippage_and_cost_pct), cfg.tick_size_inr)
+                        if spot_exits:
+                            pass  # label has no breakeven/trail: SPOT exit mode does not use them live either
+                        elif not pos.breakeven_locked and gain_pct >= cfg.breakeven_trigger_pct:
+                            new_sl = breakeven_stop_price(cfg, "LONG", pos.entry_price, pos.qty, cfg.tick_size_inr, cost_seg, cost_sym)
                             if new_sl > pos.sl_price:
                                 pos.sl_price = new_sl
                                 pos.breakeven_locked = True
@@ -372,7 +386,7 @@ def simulate_on_scored_bars(
                 else:
                     if highs[j] >= pos.sl_price:
                         sl_fill = max(pos.sl_price, opens[j])
-                        _close_pos(sl_fill, cur_ts, j, "SL_HIT", apply_exit_slip=False)
+                        _close_pos(sl_fill, cur_ts, j, "SL_HIT", apply_exit_slip=True)
                     elif lows[j] <= pos.target_price:
                         tp_fill = min(pos.target_price, opens[j])
                         _close_pos(tp_fill, cur_ts, j, "TARGET_HIT", apply_exit_slip=True)
@@ -380,8 +394,10 @@ def simulate_on_scored_bars(
                         pos.highest_seen = max(pos.highest_seen, highs[j])
                         pos.lowest_seen = min(pos.lowest_seen, lows[j])
                         gain_pct = (pos.entry_price - pos.lowest_seen) / pos.entry_price
-                        if not pos.breakeven_locked and gain_pct >= cfg.breakeven_trigger_pct:
-                            new_sl = _snap(pos.entry_price * (1.0 - cfg.slippage_and_cost_pct), cfg.tick_size_inr)
+                        if spot_exits:
+                            pass
+                        elif not pos.breakeven_locked and gain_pct >= cfg.breakeven_trigger_pct:
+                            new_sl = breakeven_stop_price(cfg, "SHORT", pos.entry_price, pos.qty, cfg.tick_size_inr, cost_seg, cost_sym)
                             if new_sl < pos.sl_price:
                                 pos.sl_price = new_sl
                                 pos.breakeven_locked = True
@@ -405,10 +421,16 @@ def simulate_on_scored_bars(
         sig_side: Optional[str] = None
         sig_prob = 0.0
 
-        if not np.isnan(lp) and lp >= cfg.min_signal_prob:
+        long_hit = not np.isnan(lp) and lp >= cfg.entry_threshold()
+        short_hit = cfg.allow_short and not np.isnan(sp) and sp >= cfg.entry_threshold()
+        if long_hit and short_hit:
+            # M11: same rule as live -> an ambiguous bar is no trade
+            skipped["Conflicting LONG/SHORT signals"] = skipped.get("Conflicting LONG/SHORT signals", 0) + 1
+            continue
+        if long_hit:
             sig_side = "LONG"
             sig_prob = float(lp)
-        elif cfg.allow_short and not np.isnan(sp) and sp >= cfg.min_signal_prob:
+        elif cfg.allow_short and not np.isnan(sp) and sp >= cfg.entry_threshold():
             sig_side = "SHORT"
             sig_prob = float(sp)
 
@@ -422,7 +444,7 @@ def simulate_on_scored_bars(
             continue
 
         feat_row = feat_df.iloc[j]
-        if not feat_row[FEATURE_COLS].isna().any():
+        if not feat_row[sim_cols].isna().any():
             bars_since_loss = (j - guard.last_loss_bar_idx) if guard.last_loss_bar_idx is not None else None
             decision = evaluate_signal_filters(
                 sig_side,
@@ -431,13 +453,30 @@ def simulate_on_scored_bars(
                 cfg,
                 bars_since_last_loss=bars_since_loss,
                 last_loss_side=guard.last_loss_side,
+                volume_valid="vol_zscore_20" in sim_cols,
             )
             if not decision.allowed:
                 skipped[decision.reason] = skipped.get(decision.reason, 0) + 1
                 continue
 
+        # Phase 2 context filters (same function as live), evaluated on bar j close
+        recrossed = None
+        if guard.last_loss_side == sig_side and guard.last_loss_bar_idx is not None:
+            since = ctx_dist_ema9[guard.last_loss_bar_idx + 1 : j + 1]
+            recrossed = bool((since < 0).any()) if sig_side == "LONG" else bool((since > 0).any())
+        ok, why = evaluate_context_filters(
+            sig_side, ctx_df.iloc[j].to_dict(), cfg, timestamps[j], recrossed_ema9=recrossed
+        )
+        if not ok:
+            key = why.split(" ")[0] + " filter"
+            skipped[key] = skipped.get(key, 0) + 1
+            continue
+
         entry_fill = round(_apply_slippage(opens[j + 1], sig_side, cfg.slippage_and_cost_pct), 2)
         trade_qty = compute_position_qty(entry_fill, cfg)
+        if trade_qty <= 0:
+            skipped["One lot exceeds risk cap"] = skipped.get("One lot exceeds risk cap", 0) + 1
+            continue
         if sig_side == "LONG":
             sl_px = _snap(entry_fill * (1.0 - cfg.sl_pct), cfg.tick_size_inr)
             tgt_px = _snap(entry_fill * (1.0 + cfg.target_pct), cfg.tick_size_inr)
@@ -457,6 +496,7 @@ def simulate_on_scored_bars(
             signal_prob=sig_prob,
             highest_seen=entry_fill,
             lowest_seen=entry_fill,
+            entry_idx=j + 1,
         )
 
     if pos is not None:
@@ -486,17 +526,24 @@ def run_saved_model_backtest(
     *,
     oos_tail: Optional[float] = None,
     source_csv: str = "",
+    allow_in_sample: bool = False,
 ) -> BacktestReport:
-    """Score historical OHLCV with saved artifacts (`lgbm_long.joblib` / `lgbm_short.joblib`)."""
+    """Score historical OHLCV with saved artifacts, on the model's untouched holdout only (unless allow_in_sample)."""
     feat_df = build_features(df)
-    valid_mask = ~feat_df[FEATURE_COLS].isna().any(axis=1)
-    valid_X = feat_df.loc[valid_mask, FEATURE_COLS]
+    cols = select_feature_cols(df)
+    if Path(cfg.long_model_path).exists():
+        cols = list(joblib.load(cfg.long_model_path).get("feature_cols") or cols)
+    valid_mask = ~feat_df[cols].isna().any(axis=1)
+    valid_X = feat_df.loc[valid_mask, cols]
 
     long_probs = pd.Series(np.nan, index=df.index, dtype=float)
     short_probs = pd.Series(np.nan, index=df.index, dtype=float)
 
+    holdout_start = None
     if Path(cfg.long_model_path).exists() and not valid_X.empty:
-        long_model = joblib.load(cfg.long_model_path)["model"]
+        long_bundle = joblib.load(cfg.long_model_path)
+        long_model = long_bundle["model"]
+        holdout_start = long_bundle.get("holdout_start")
         long_probs.loc[valid_X.index] = long_model.predict_proba(valid_X)[:, 1]
 
     if cfg.allow_short and Path(cfg.short_model_path).exists() and not valid_X.empty:
@@ -504,6 +551,14 @@ def run_saved_model_backtest(
         short_probs.loc[valid_X.index] = short_model.predict_proba(valid_X)[:, 1]
 
     eval_mask = valid_mask.copy()
+    if not allow_in_sample:
+        # H3: a saved model may only be judged on data it never saw (its untouched holdout).
+        if not holdout_start:
+            raise ValueError(
+                "Saved model has no holdout_start (trained by an older version): retrain, or pass --allow-in-sample "
+                "and treat the result as IN-SAMPLE."
+            )
+        eval_mask = eval_mask & pd.Series(df.index >= pd.Timestamp(holdout_start), index=df.index)
     if oos_tail is not None and 0.0 < oos_tail < 1.0:
         cutoff = int(len(df) * (1.0 - oos_tail))
         tail_mask = pd.Series(False, index=df.index)
@@ -516,7 +571,7 @@ def run_saved_model_backtest(
         short_probs,
         cfg,
         eval_mask=eval_mask,
-        mode=f"saved_model_oos_{int(oos_tail * 100)}pct" if oos_tail else "saved_model",
+        mode=("IN_SAMPLE_saved_model" if allow_in_sample else "saved_model_holdout") + (f"_tail{int(oos_tail * 100)}pct" if oos_tail else ""),
         source_csv=source_csv,
     )
 
@@ -547,14 +602,15 @@ def run_walk_forward_backtest(
         else pd.Series(0.0, index=df.index)
     )
 
-    valid_idx = feat_df.dropna(subset=FEATURE_COLS).index.intersection(long_target.dropna().index)
+    cols = select_feature_cols(df)
+    valid_idx = feat_df.dropna(subset=cols).index.intersection(long_target.dropna().index)
     if cfg.allow_short:
         valid_idx = valid_idx.intersection(short_target.dropna().index)
 
     if len(valid_idx) < 400:
         raise ValueError(f"Not enough valid bars ({len(valid_idx)}) for walk-forward backtest (need 400+).")
 
-    X = feat_df.loc[valid_idx, FEATURE_COLS]
+    X = feat_df.loc[valid_idx, cols]
     y_long = long_target.loc[valid_idx].astype(int)
     y_short = short_target.loc[valid_idx].astype(int)
 
@@ -564,16 +620,18 @@ def run_walk_forward_backtest(
     eval_mask = pd.Series(False, index=df.index)
 
     for train_i, val_i in tscv.split(X):
-        cal_split = int(len(train_i) * 0.8)
-        tr_end = max(1, cal_split - horizon_bars)
-        tr_i, cal_i = train_i[:tr_end], train_i[cal_split:]
+        tr_i, es_i, cal_i = purged_three_way(train_i, purge=horizon_bars)
 
-        m_long = fit_calibrated_lgbm(X.iloc[tr_i], y_long.iloc[tr_i], X.iloc[cal_i], y_long.iloc[cal_i])
+        m_long = fit_calibrated_lgbm(
+            X.iloc[tr_i], y_long.iloc[tr_i], X.iloc[es_i], y_long.iloc[es_i], X.iloc[cal_i], y_long.iloc[cal_i]
+        )
         val_dates = X.index[val_i]
         oos_long.loc[val_dates] = m_long.predict_proba(X.iloc[val_i])[:, 1]
 
         if cfg.allow_short:
-            m_short = fit_calibrated_lgbm(X.iloc[tr_i], y_short.iloc[tr_i], X.iloc[cal_i], y_short.iloc[cal_i])
+            m_short = fit_calibrated_lgbm(
+                X.iloc[tr_i], y_short.iloc[tr_i], X.iloc[es_i], y_short.iloc[es_i], X.iloc[cal_i], y_short.iloc[cal_i]
+            )
             oos_short.loc[val_dates] = m_short.predict_proba(X.iloc[val_i])[:, 1]
 
         eval_mask.loc[val_dates] = True
@@ -595,7 +653,7 @@ def run_chronological_split_backtest(
     *,
     train_until: str,
     test_from: str,
-    horizon_bars: int = 24,
+    horizon_bars: int = 12,
     source_csv: str = "",
 ) -> BacktestReport:
     """
@@ -622,30 +680,31 @@ def run_chronological_split_backtest(
         raise ValueError(f"test_from ({test_from}) must be strictly after train_until ({train_until})")
 
     train_idx = feat_df.index[feat_df.index <= train_cut]
-    train_valid = train_idx.intersection(feat_df.dropna(subset=FEATURE_COLS).index).intersection(long_target.dropna().index)
+    cols = select_feature_cols(df)
+    train_valid = train_idx.intersection(feat_df.dropna(subset=cols).index).intersection(long_target.dropna().index)
     if cfg.allow_short:
         train_valid = train_valid.intersection(short_target.dropna().index)
 
     if len(train_valid) < 400:
         raise ValueError(f"Not enough training bars ({len(train_valid)}) up to {train_until}.")
 
-    X_tr_all = feat_df.loc[train_valid, FEATURE_COLS]
+    X_tr_all = feat_df.loc[train_valid, cols]
     y_l_all = long_target.loc[train_valid].astype(int)
     y_s_all = short_target.loc[train_valid].astype(int)
 
-    split_pt = int(len(X_tr_all) * 0.85)
-    tr_end = max(1, split_pt - horizon_bars)
+    tr_i, es_i, cal_i = purged_three_way(np.arange(len(X_tr_all)), purge=horizon_bars)
 
-    m_long = fit_calibrated_lgbm(X_tr_all.iloc[:tr_end], y_l_all.iloc[:tr_end], X_tr_all.iloc[split_pt:], y_l_all.iloc[split_pt:])
-    m_short = (
-        fit_calibrated_lgbm(X_tr_all.iloc[:tr_end], y_s_all.iloc[:tr_end], X_tr_all.iloc[split_pt:], y_s_all.iloc[split_pt:])
-        if cfg.allow_short
-        else None
-    )
+    def _fit(y_all):
+        return fit_calibrated_lgbm(
+            X_tr_all.iloc[tr_i], y_all.iloc[tr_i], X_tr_all.iloc[es_i], y_all.iloc[es_i], X_tr_all.iloc[cal_i], y_all.iloc[cal_i]
+        )
 
-    valid_mask = ~feat_df[FEATURE_COLS].isna().any(axis=1)
+    m_long = _fit(y_l_all)
+    m_short = _fit(y_s_all) if cfg.allow_short else None
+
+    valid_mask = ~feat_df[cols].isna().any(axis=1)
     oos_mask = valid_mask & (df.index >= test_start)
-    valid_X = feat_df.loc[valid_mask, FEATURE_COLS]
+    valid_X = feat_df.loc[valid_mask, cols]
 
     long_probs = pd.Series(np.nan, index=df.index, dtype=float)
     short_probs = pd.Series(np.nan, index=df.index, dtype=float)
@@ -668,51 +727,99 @@ def simulate_spot_to_option_overlay(
     spot_report: BacktestReport,
     cfg: BotConfig,
     *,
-    base_premium_inr: float = 150.0,
+    spot_df: Optional[pd.DataFrame] = None,
+    iv: float = 0.13,
+    dte_days: float = 3.0,
     delta: float = 0.50,
-    gamma: float = 0.0007,
-    theta_per_hour_inr: float = 1.8,
     option_qty: int = 65,
     option_slippage_pct: float = 0.0040,
+    stop_extra_slippage_pct: float = 0.01,
     option_brokerage_per_order_inr: float = 20.0,
-    option_statutory_pct: float = 0.000625,
+    base_premium_inr: Optional[float] = None,
+    gamma: Optional[float] = None,
+    theta_per_hour_inr: Optional[float] = None,
 ) -> dict:
     """
-    Estimate ATM CE/PE option PnL from real Nifty Spot trades (delta-gamma-theta model).
-    Clearly marked as an analytical option approximation when expired historical option chains are unavailable.
-    """
-    mapped_trades = []
-    equity = 0.0
-    peak = 0.0
-    max_dd = 0.0
-    cur_streak = 0
-    longest_streak = 0
+    ILLUSTRATIVE ATM option PnL modelled from spot trades (H4). This is NOT a measurement: it assumes an ATM
+    premium, delta, gamma and theta from a Black-Scholes approximation and ignores IV changes and the actual
+    strike/expiry. Use real historical option candles before trusting any option number.
 
-    for t in spot_report.trades:
+    Improvements over the previous fixed-Rs150 model:
+      - premium, gamma and theta scale with the spot level, IV and days to expiry;
+      - refuses (valid=False) when the "spot" series is not index-like (e.g. the Rs180 synthetic sample);
+      - when `spot_df` is given, the premium path is walked bar by bar so the option disaster stop can trigger
+        before the spot exit (path dependence), with extra slippage on stop fills;
+      - costs use the itemized option cost model.
+    """
+    trades_in = spot_report.trades
+    spot_levels = [float(t["entry"]) for t in trades_in]
+    median_spot = float(np.median(spot_levels)) if spot_levels else 0.0
+    valid = median_spot >= 1000.0
+    warning = None if valid else (
+        f"Spot level {median_spot:.2f} is not index-like: the option model assumes NIFTY-scale prices. Result is meaningless."
+    )
+
+    T = max(dte_days, 0.25) / 365.0
+    def _premium(spot: float) -> float:
+        return 0.4 * spot * iv * math.sqrt(T)
+
+    mapped_trades = []
+    equity = peak = max_dd = 0.0
+    cur_streak = longest_streak = 0
+    stop_pct = cfg.option_disaster_sl_pct if (cfg.signal_underlying_mode and cfg.exit_mode == "SPOT") else cfg.option_sl_pct
+    tgt_pct = None if (cfg.signal_underlying_mode and cfg.exit_mode == "SPOT") else cfg.option_target_pct
+
+    for t in trades_in:
         opt_type = "CE" if t["side"] == "LONG" else "PE"
+        sign = 1.0 if t["side"] == "LONG" else -1.0
         spot_entry = float(t["entry"])
         spot_exit = float(t["exit"])
-        d_spot = (spot_exit - spot_entry) if t["side"] == "LONG" else (spot_entry - spot_exit)
-
         dt_in = datetime.strptime(t["entry_time"], "%Y-%m-%d %H:%M:%S")
         dt_out = datetime.strptime(t["exit_time"], "%Y-%m-%d %H:%M:%S")
-        hold_hours = max(0.083, (dt_out - dt_in).total_seconds() / 3600.0)
 
-        est_move = (delta * d_spot) + (0.5 * gamma * (d_spot ** 2) * (1.0 if d_spot >= 0 else -1.0)) - (theta_per_hour_inr * hold_hours)
-        entry_prem = round(base_premium_inr * (1.0 + option_slippage_pct), 2)
-        raw_exit_prem = max(1.0, base_premium_inr + est_move)
+        prem0 = base_premium_inr or _premium(spot_entry)
+        g = gamma if gamma is not None else 0.4 / max(1e-9, spot_entry * iv * math.sqrt(T))
+        th_hr = theta_per_hour_inr if theta_per_hour_inr is not None else prem0 / (2.0 * max(dte_days, 0.25)) / 6.25
 
-        sl_prem = round(entry_prem * (1.0 - cfg.option_sl_pct), 2)
-        tgt_prem = round(entry_prem * (1.0 + cfg.option_target_pct), 2)
-        if raw_exit_prem <= sl_prem:
-            raw_exit_prem = sl_prem
-        elif raw_exit_prem >= tgt_prem:
-            raw_exit_prem = tgt_prem
+        def _prem_at(spot: float, hours: float) -> float:
+            d = sign * (spot - spot_entry)
+            return max(0.05, prem0 + delta * d + 0.5 * g * d * d - th_hr * hours)
 
-        exit_prem = round(max(0.05, raw_exit_prem * (1.0 - option_slippage_pct)), 2)
+        entry_prem = round(prem0 * (1.0 + option_slippage_pct), 2)
+        stop_prem = entry_prem * (1.0 - stop_pct)
+        tgt_prem = entry_prem * (1.0 + tgt_pct) if tgt_pct else None
+        reason = t["reason"]
+        exit_raw = None
+
+        if spot_df is not None:
+            path = spot_df[(spot_df.index > dt_in) & (spot_df.index <= dt_out)]
+            for ts, bar in path.iterrows():
+                hrs = (ts.to_pydatetime() - dt_in).total_seconds() / 3600.0
+                adverse = bar["low"] if sign > 0 else bar["high"]
+                favourable = bar["high"] if sign > 0 else bar["low"]
+                if _prem_at(adverse, hrs) <= stop_prem:
+                    exit_raw = stop_prem * (1.0 - stop_extra_slippage_pct)
+                    reason = "OPTION_DISASTER_STOP" if tgt_pct is None else "OPTION_SL"
+                    break
+                if tgt_prem is not None and _prem_at(favourable, hrs) >= tgt_prem:
+                    exit_raw = tgt_prem
+                    reason = "OPTION_TARGET"
+                    break
+        if exit_raw is None:
+            hold_hours = max(0.083, (dt_out - dt_in).total_seconds() / 3600.0)
+            exit_raw = _prem_at(spot_exit, hold_hours)
+            if exit_raw <= stop_prem:
+                exit_raw = stop_prem * (1.0 - stop_extra_slippage_pct)
+            elif tgt_prem is not None and exit_raw >= tgt_prem:
+                exit_raw = tgt_prem
+
+        exit_prem = round(max(0.05, exit_raw * (1.0 - option_slippage_pct)), 2)
         gross_pnl = round((exit_prem - entry_prem) * option_qty, 2)
         brok = cfg.brokerage_per_order_inr if cfg.brokerage_per_order_inr > 0 else option_brokerage_per_order_inr
-        fees = round((2.0 * brok) + ((entry_prem + exit_prem) * option_qty * option_statutory_pct), 2)
+        if cfg.cost_model == "NONE":
+            fees = 0.0
+        else:
+            fees = round_trip_costs(entry_prem * option_qty, exit_prem * option_qty, OPTION_RATES, brok).total
         net_pnl = round(gross_pnl - fees, 2)
 
         equity += net_pnl
@@ -739,7 +846,7 @@ def simulate_spot_to_option_overlay(
                 "gross_pnl": gross_pnl,
                 "fees_inr": fees,
                 "pnl": net_pnl,
-                "reason": t["reason"],
+                "reason": reason,
             }
         )
 
@@ -751,7 +858,11 @@ def simulate_spot_to_option_overlay(
     pf = round(gross_win / gross_loss, 3) if gross_loss > 0 else (None if gross_win == 0 else 999.0)
     net_total = round(sum(x["pnl"] for x in mapped_trades), 2)
     return {
-        "model": f"ATM delta={delta} base_prem={base_premium_inr} qty={option_qty} opt_slip={option_slippage_pct:.2%}",
+        "ILLUSTRATIVE": "Modelled option PnL (BS approximation), not measured on option prices.",
+        "valid": valid,
+        "warning": warning,
+        "model": f"ATM iv={iv:.0%} dte={dte_days}d delta={delta} qty={option_qty} opt_slip={option_slippage_pct:.2%} "
+        f"stop={stop_pct:.0%} path={'bars' if spot_df is not None else 'endpoints'}",
         "trades": n,
         "wins": len(wins),
         "losses": len(losses),
@@ -777,7 +888,7 @@ def print_backtest_report(rep: BacktestReport) -> None:
     print(
         f"Config         : Threshold={rep.threshold_pct:.1f}% | Qty={rep.qty} | "
         f"SL={rep.sl_pct:.2f}% | TGT={rep.target_pct:.2f}% | Slip={rep.slippage_and_cost_pct:.3f}% | "
-        f"Brok={rep.brokerage_per_order_inr:.1f}/ord | Stat={rep.statutory_cost_pct:.3f}% | AllowShort={rep.allow_short}"
+        f"Brok={rep.brokerage_per_order_inr:.1f}/ord | Costs={rep.cost_model} | AllowShort={rep.allow_short}"
     )
     print(f"Max ML Probs   : LONG={rep.max_long_prob_pct:.2f}% | SHORT={rep.max_short_prob_pct:.2f}%")
     print(f"Trades         : {rep.total_trades} (Wins={rep.wins}, Losses={rep.losses}, WinRate={rep.win_rate_pct:.2f}%)")
@@ -812,13 +923,14 @@ def main() -> None:
     parser.add_argument("--test-from", default=None, help="Out-of-sample test start timestamp/date for chronological-split")
     parser.add_argument("--spot-to-option", action="store_true", help="Also output ATM CE/PE option PnL simulation")
     parser.add_argument("--oos-tail", type=float, default=None, help="Evaluate only the final fraction of bars (e.g. 0.15)")
+    parser.add_argument("--allow-in-sample", action="store_true", help="Score a saved model on data it was fitted on (IN-SAMPLE, misleading)")
     parser.add_argument("--threshold", type=float, default=None, help="Override MIN_SIGNAL_PROB (e.g. 0.70)")
     parser.add_argument("--allow-short", action="store_true", help="Enable SHORT signals during backtest")
     parser.add_argument("--qty", type=int, default=None, help="Override trade quantity")
     parser.add_argument("--sl-pct", type=float, default=None, help="Override SL_PCT (decimal, e.g. 0.004)")
     parser.add_argument("--target-pct", type=float, default=None, help="Override TARGET_PCT (decimal, e.g. 0.005)")
     parser.add_argument("--slippage", type=float, default=None, help="Override SLIPPAGE_AND_COST_PCT (decimal, e.g. 0.0001)")
-    parser.add_argument("--horizon", type=int, default=12, help="Triple-barrier horizon for walk-forward mode")
+    parser.add_argument("--horizon", type=int, default=None, help="Triple-barrier horizon and time stop in bars (default: LABEL_HORIZON_BARS)")
     parser.add_argument("--enable-volume-filter", action="store_true", help="Enable low-volume chop filter")
     parser.add_argument("--enable-trend-filter", action="store_true", help="Enable EMA spread trend-alignment filter")
     parser.add_argument("--enable-anti-fomo", action="store_true", help="Enable anti-FOMO extension and candle confirmation filter")
@@ -854,7 +966,11 @@ def main() -> None:
         cfg.enable_dynamic_sizing = True
     if args.no_fees:
         cfg.brokerage_per_order_inr = 0.0
-        cfg.statutory_cost_pct = 0.0
+        cfg.cost_model = "NONE"
+
+    if args.horizon is not None:
+        cfg.label_horizon_bars = args.horizon
+    args.horizon = cfg.label_horizon_bars
 
     df = pd.read_csv(args.csv, parse_dates=["datetime"]).set_index("datetime").sort_index()
     required = {"open", "high", "low", "close", "volume"}
@@ -876,15 +992,21 @@ def main() -> None:
             source_csv=str(args.csv),
         )
     else:
-        report = run_saved_model_backtest(df, cfg, oos_tail=args.oos_tail, source_csv=str(args.csv))
+        report = run_saved_model_backtest(
+            df, cfg, oos_tail=args.oos_tail, source_csv=str(args.csv), allow_in_sample=args.allow_in_sample
+        )
 
     print_backtest_report(report)
 
     payload = asdict(report)
     if args.spot_to_option:
-        opt_summary = simulate_spot_to_option_overlay(report, cfg, option_qty=max(65, cfg.qty if cfg.qty >= 65 else 65))
+        opt_summary = simulate_spot_to_option_overlay(
+            report, cfg, spot_df=df, option_qty=max(65, cfg.qty if cfg.qty >= 65 else 65)
+        )
         payload["option_simulation"] = opt_summary
-        print("\n=== Simulated ATM CE/PE Option Overlay (Analytical Approximation) ===")
+        print("\n=== ILLUSTRATIVE ATM CE/PE Option Overlay (modelled, NOT measured on option prices) ===")
+        if not opt_summary["valid"]:
+            print(f"WARNING: {opt_summary['warning']}")
         print(
             f"Trades={opt_summary['trades']} (W={opt_summary['wins']}/L={opt_summary['losses']}, WR={opt_summary['win_rate_pct']:.2f}%) | "
             f"Gross={opt_summary['gross_pnl_inr']:+.2f} | Fees={opt_summary['total_fees_inr']:.2f} | "

@@ -94,7 +94,9 @@ def test_execution_discipline_breakeven_trail_and_kill_switch():
             slippage_and_cost_pct=0.0,
             brokerage_per_order_inr=0.0,
             statutory_cost_pct=0.0,
+            cost_model="NONE",
             sl_modify_min_interval_sec=0.0,
+            paper_option_slippage_pct=0.0,  # this test checks SL/target arithmetic, not fill realism
             max_consecutive_losses=2,
             cooldown_seconds_after_loss=600,
             enforce_session_hours=True,
@@ -177,6 +179,7 @@ def test_backtest_conservative_tiebreak_and_daily_guardrails():
         slippage_and_cost_pct=0.0,
         brokerage_per_order_inr=0.0,
         statutory_cost_pct=0.0,
+        cost_model="NONE",
         max_consecutive_losses=1,
         cooldown_seconds_after_loss=0,
         enforce_session_hours=True,
@@ -258,7 +261,7 @@ def test_execution_race_breakeven_failure_and_kill_switch_safety():
         async def place_sl_order(self, exchange_segment, symbol, side, qty, trigger_price_inr, product, tick_size_inr=0.05):
             return "SL-1"
 
-        async def modify_sl_order(self, sl_order_id, new_trigger_price_inr, tick_size_inr=0.05):
+        async def modify_sl_order(self, sl_order_id, new_trigger_price_inr, tick_size_inr=0.05, exit_side="SHORT"):
             if self.fail_modify:
                 raise RuntimeError("Rate limit")
             return True
@@ -290,6 +293,7 @@ def test_execution_race_breakeven_failure_and_kill_switch_safety():
             breakeven_trigger_pct=0.005,
             brokerage_per_order_inr=0.0,
             statutory_cost_pct=0.0,
+            cost_model="NONE",
             max_daily_loss_inr=100.0,
             enforce_session_hours=True,
         )
@@ -393,6 +397,7 @@ def test_spot_to_option_resolver_and_execution_routing():
     cfg = BotConfig(
         mode="PAPER",
         min_signal_prob=0.50,
+        paper_option_slippage_pct=0.0,  # routing/level test; fill realism is tested in test_safety
         signal_underlying_mode=True,
         signal_instrument_id=10854,
         option_sl_pct=0.15,
@@ -401,6 +406,7 @@ def test_spot_to_option_resolver_and_execution_routing():
         option_trail_step_pct=0.08,
         brokerage_per_order_inr=0.0,
         statutory_cost_pct=0.0,
+        cost_model="NONE",
         slippage_and_cost_pct=0.0,
     )
     adapter = SahiBrokerAdapter(cfg)
@@ -486,4 +492,5 @@ def test_spot_to_option_resolver_and_execution_routing():
     spot_rep = simulate_on_scored_bars(df, p_l, pd.Series(0.0, index=df.index), BotConfig(min_signal_prob=0.8))
     overlay = simulate_spot_to_option_overlay(spot_rep, cfg)
     assert overlay["trades"] == spot_rep.total_trades
+    assert overlay["valid"] is False  # Rs200 "spot" is not index-like: flagged, never silently trusted
 

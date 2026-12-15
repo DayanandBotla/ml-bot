@@ -2,6 +2,11 @@
 
 Production-structured Python intraday trading bot combining **calibrated LightGBM signal scoring**, **strict execution discipline**, **official Sahi Trade API (`sahiapi`)**, and a **real-time WebSocket browser dashboard**.
 
+> **Status (Dec 2026 audit fixes):** PAPER is the default mode, the dashboard requires `BOT_UI_PASSWORD`,
+> LIVE requires `BOT_CONFIRM_LIVE=I_UNDERSTAND_REAL_ORDERS`, and PAPER/LIVE refuse synthetic or
+> wrong-instrument models. No profitability has been demonstrated on real data. VPS deploy steps:
+> [`deploy/RUNBOOK.md`](deploy/RUNBOOK.md). Every scored bar is journalled to `logs/signals_<mode>_<date>.csv`.
+
 ---
 
 ## Project Architecture

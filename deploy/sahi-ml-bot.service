@@ -11,6 +11,7 @@ Type=simple
 User=<USER>
 WorkingDirectory=/opt/sahi_ml_intraday_bot
 Environment=PYTHONUNBUFFERED=1
+# .env in WorkingDirectory is loaded by the app. It must set BOT_UI_PASSWORD, and BOT_MODE=PAPER for paper trading.
 ExecStart=/opt/sahi_ml_intraday_bot/.venv/bin/uvicorn bot.main:app --host 127.0.0.1 --port 8001
 Restart=always
 RestartSec=5

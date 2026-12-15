@@ -8,3 +8,7 @@ artifacts/*.joblib
 artifacts/*.json
 data/*.csv
 !data/sample_5m.csv
+logs/*.json
+logs/*.json.tmp
+data/*.meta.json
+!data/sample_5m.csv.meta.json
