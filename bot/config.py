@@ -98,6 +98,9 @@ class BotConfig:
     breakeven_trigger_pct: float = field(default_factory=lambda: float(os.getenv("BREAKEVEN_TRIGGER_PCT", "0.0025")))
     trail_step_pct: float = field(default_factory=lambda: float(os.getenv("TRAIL_STEP_PCT", "0.0015")))
     slippage_and_cost_pct: float = field(default_factory=lambda: float(os.getenv("SLIPPAGE_AND_COST_PCT", "0.0005")))
+    # PAPER fills on options: adverse slippage = max(PAPER_OPTION_SLIPPAGE_PCT x LTP, half the quoted spread, 1 tick).
+    # Same 0.4% the option overlay backtest assumes; costs are added separately by COST_MODEL.
+    paper_option_slippage_pct: float = field(default_factory=lambda: float(os.getenv("PAPER_OPTION_SLIPPAGE_PCT", "0.004")))
     brokerage_per_order_inr: float = field(default_factory=lambda: float(os.getenv("BROKERAGE_PER_ORDER_INR", "20.0")))
     statutory_cost_pct: float = field(default_factory=lambda: float(os.getenv("STATUTORY_COST_PCT", "0.0003")))
     # H5: ITEMIZED = STT/exchange/SEBI/stamp/GST per bot.costs (default); FLAT = legacy statutory_cost_pct; NONE = zero

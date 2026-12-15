@@ -374,6 +374,16 @@ class BotRuntime:
             or instrument_id == self.cfg.signal_instrument_id
         )
 
+        pos = self.engine.position
+        if (
+            spread_pct is not None
+            and pos is not None
+            and instrument_id > 0
+            and instrument_id == pos.instrument_id
+            and isinstance(self.engine.broker, PaperBrokerAdapter)
+        ):
+            # PAPER: simulated exits pay at least half the live quoted spread
+            self.engine.broker.update_ltp(pos.symbol, ltp, spread_pct)
         await self.engine.on_tick(ltp, ts, instrument_id=instrument_id if instrument_id > 0 else None)
 
         # Unsubscribe option stream once position is closed
@@ -628,7 +638,7 @@ class BotRuntime:
             return
 
         if isinstance(self.engine.broker, PaperBrokerAdapter) and opt_ltp > 0:
-            self.engine.broker.update_ltp(opt["symbol"], opt_ltp)
+            self.engine.broker.update_ltp(opt["symbol"], opt_ltp, opt_spread)
 
         self.push_event(
             "INFO",

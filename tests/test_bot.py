@@ -96,6 +96,7 @@ def test_execution_discipline_breakeven_trail_and_kill_switch():
             statutory_cost_pct=0.0,
             cost_model="NONE",
             sl_modify_min_interval_sec=0.0,
+            paper_option_slippage_pct=0.0,  # this test checks SL/target arithmetic, not fill realism
             max_consecutive_losses=2,
             cooldown_seconds_after_loss=600,
             enforce_session_hours=True,
@@ -396,6 +397,7 @@ def test_spot_to_option_resolver_and_execution_routing():
     cfg = BotConfig(
         mode="PAPER",
         min_signal_prob=0.50,
+        paper_option_slippage_pct=0.0,  # routing/level test; fill realism is tested in test_safety
         signal_underlying_mode=True,
         signal_instrument_id=10854,
         option_sl_pct=0.15,

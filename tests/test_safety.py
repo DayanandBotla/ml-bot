@@ -741,3 +741,45 @@ def test_m9_label_params_cannot_be_changed_from_ui():
         UpdateConfigRequest(target_pct=0.01)
     ok = UpdateConfigRequest(option_sl_pct=0.2, option_target_pct=0.3)
     assert ok.model_dump(exclude_none=True) == {"option_sl_pct": 0.2, "option_target_pct": 0.3}
+
+
+# ---------------------------------------------------------------------------
+# PAPER: live data only, simulated orders
+# ---------------------------------------------------------------------------
+def test_paper_never_calls_broker_order_endpoints(tmp_path):
+    class ReaderOnly(SahiBrokerAdapter):
+        """Market-data reader: any order or account call is a test failure."""
+
+        def __init__(self, cfg):
+            super().__init__(cfg)
+            self.forbidden = []
+
+        def _call(self, method, *a, **k):
+            if method in ("place_order", "modify_order", "cancel_order", "get_order_detail",
+                          "get_trade_list_for_order", "get_positions", "get_order_list"):
+                self.forbidden.append(method)
+                raise AssertionError(f"PAPER called broker endpoint {method}")
+            return {}
+
+    async def _run():
+        cfg = _cfg(mode="PAPER", logs_dir=str(tmp_path), breakeven_trigger_pct=0.05)
+        reader = ReaderOnly(cfg)
+        reader.api = object()
+        broker = PaperBrokerAdapter(cfg, sahi_reader=reader)
+        broker.update_ltp("NIFTY26DEC24500CE", 100.0, 0.01)
+        eng = ExecutionEngine(cfg, broker)
+        assert await eng.on_signal(
+            "LONG", 0.9, T0, trade_symbol="NIFTY26DEC24500CE", trade_segment="NFO", trade_instrument_id=0, ref_price=100.0
+        )
+        await eng.reconcile_broker_state()
+        await eng.on_tick(108.0, T0 + timedelta(minutes=1))  # breakeven lock -> modify
+        await eng.on_tick(130.0, T0 + timedelta(minutes=2))  # target -> cancel SL + market exit
+        assert eng.position is None
+        assert reader.forbidden == []
+        rec = eng.stats.trade_log[-1]
+        # entry: 100 + max(0.4% = 0.40, half spread 0.50, tick) = 100.50; exit: 130 - max(0.52, 0.65) = 129.35
+        assert rec["entry"] == 100.5 and rec["exit"] == 129.35
+        assert rec["entry_slippage_inr"] == 0.5
+        assert list(tmp_path.glob("paper_trades_*.csv"))
+
+    asyncio.run(_run())

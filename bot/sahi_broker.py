@@ -197,9 +197,20 @@ class PaperBrokerAdapter(BrokerAdapter):
         self.last_ltp: dict[str, float] = {}
         self._oid = 5000
         self.open_sl_orders: dict[str, float] = {}
+        self.last_spread_pct: dict[str, float] = {}
 
-    def update_ltp(self, symbol: str, price_inr: float) -> None:
+    def update_ltp(self, symbol: str, price_inr: float, spread_pct: Optional[float] = None) -> None:
         self.last_ltp[symbol] = float(price_inr)
+        if spread_pct is not None and spread_pct >= 0:
+            self.last_spread_pct[symbol] = float(spread_pct)
+
+    def paper_slippage_inr(self, exchange_segment: str, symbol: str, ltp: float) -> float:
+        """Adverse slippage per unit for a simulated market fill. Nothing is ever sent to the broker."""
+        if exchange_segment.upper() in OPTION_SEGMENTS:
+            half_spread = ltp * self.last_spread_pct.get(symbol, 0.0) / 2.0
+            floor = 0.05 if self.cfg.paper_option_slippage_pct > 0 else 0.0
+            return max(ltp * self.cfg.paper_option_slippage_pct, half_spread, floor)
+        return ltp * self.cfg.slippage_and_cost_pct
 
     async def connect(self) -> dict:
         if self.sahi_reader is not None:
@@ -216,10 +227,13 @@ class PaperBrokerAdapter(BrokerAdapter):
     async def place_market_order(self, exchange_segment: str, symbol: str, side: str, qty: int, product: str) -> tuple[str, float]:
         self._oid += 1
         ltp = self.last_ltp.get(symbol, 0.0)
-        slip = ltp * self.cfg.slippage_and_cost_pct
-        fill = round(ltp + slip if side == "LONG" else max(0.05, ltp - slip), 2)
+        slip = self.paper_slippage_inr(exchange_segment, symbol, ltp) if ltp > 0 else 0.0
+        fill = round(ltp + slip if side == "LONG" else max(0.05, ltp - slip), 2) if ltp > 0 else 0.0
         oid = f"PAPER-{self._oid}"
-        log.info("[PAPER] MKT %s %s:%s x%d (%s) -> fill=%.2f (oid=%s)", side, exchange_segment, symbol, qty, product, fill, oid)
+        log.info(
+            "[PAPER] simulated MKT %s %s:%s x%d (%s) ltp=%.2f slip=%.2f -> fill=%.2f (oid=%s)",
+            side, exchange_segment, symbol, qty, product, ltp, slip, fill, oid,
+        )
         return oid, fill
 
     async def place_sl_order(
