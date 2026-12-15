@@ -783,3 +783,28 @@ def test_paper_never_calls_broker_order_endpoints(tmp_path):
         assert list(tmp_path.glob("paper_trades_*.csv"))
 
     asyncio.run(_run())
+
+
+def test_out_of_session_ticks_never_build_bars():
+    from bot.candle_aggregator import LiveCandleAggregator
+    from bot.main import MARKET_CLOSE, MARKET_OPEN
+
+    agg = LiveCandleAggregator(timeframe_minutes=5)
+    agg.session = (MARKET_OPEN, MARKET_CLOSE)
+    d = datetime(2026, 12, 15)
+    # pre-open ticks (flat 08:10-09:14) are ignored
+    for m in range(0, 60, 5):
+        assert agg.add_tick(d.replace(hour=8, minute=10 + m // 5), 100.0) is None
+    assert agg.current_bar is None
+    agg.add_tick(d.replace(hour=9, minute=15), 101.0)
+    closed = agg.add_tick(d.replace(hour=9, minute=20), 102.0)
+    assert list(closed.index) == [pd.Timestamp("2026-12-15 09:15")]
+    # post-close ticks are ignored too
+    assert agg.add_tick(d.replace(hour=15, minute=31), 103.0) is None
+    # REST warm-up and refresh drop out-of-session candles
+    idx = pd.to_datetime(["2026-12-14 15:25", "2026-12-14 15:30", "2026-12-15 09:10", "2026-12-15 09:15"])
+    df = pd.DataFrame({"open": 1.0, "high": 1.0, "low": 1.0, "close": 1.0, "volume": 0.0}, index=idx)
+    agg2 = LiveCandleAggregator(timeframe_minutes=5)
+    agg2.session = (MARKET_OPEN, MARKET_CLOSE)
+    assert agg2.preload_history(df) == 2
+    assert list(agg2.history_df().index) == [pd.Timestamp("2026-12-14 15:25"), pd.Timestamp("2026-12-15 09:15")]

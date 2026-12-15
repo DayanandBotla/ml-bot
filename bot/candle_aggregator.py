@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import datetime, timedelta
+from datetime import datetime, time as dt_time, timedelta
 from typing import Optional
 import pandas as pd
 
@@ -20,10 +20,19 @@ class LiveCandleAggregator:
         self.flush_grace_sec = max(0.0, float(flush_grace_sec))
         # M10: the first bar after a (re)start may have missed ticks from before the process came up
         self._seen_first_live_bar = False
+        # Exchange session (e.g. 09:15-15:30). When set, ticks/bars outside it are ignored: the model is trained
+        # on market-hours candles only, and flat pre/post-market bars distort RSI, EMAs and breakout features.
+        self.session: Optional[tuple[dt_time, dt_time]] = None
         self.history: list[dict] = []
         self.current_bar: Optional[dict] = None
         self._last_cum_volume: Optional[float] = None
         self._last_day: Optional[object] = None
+
+    def in_session(self, ts: datetime) -> bool:
+        if self.session is None:
+            return True
+        start, end = self.session
+        return start <= ts.time() < end
 
     def _bucket(self, ts: datetime) -> datetime:
         minute = (ts.minute // self.tf) * self.tf
@@ -33,7 +42,10 @@ class LiveCandleAggregator:
         """Load historical closed OHLCV bars for instant indicator warm-up."""
         if df is None or df.empty:
             return 0
-        df_sorted = df.sort_index().tail(self.max_bars)
+        df_sorted = df.sort_index()
+        if self.session is not None:
+            df_sorted = df_sorted[[self.in_session(t) for t in df_sorted.index]]
+        df_sorted = df_sorted.tail(self.max_bars)
         self.history = [
             {
                 "datetime": idx.to_pydatetime() if hasattr(idx, "to_pydatetime") else idx,
@@ -67,6 +79,8 @@ class LiveCandleAggregator:
         Returns a DataFrame of CLOSED candles ONLY on the exact tick that starts a new bar;
         otherwise returns None.
         """
+        if not self.in_session(ts):
+            return None
         bucket = self._bucket(ts)
         closed_df: Optional[pd.DataFrame] = None
 
@@ -139,6 +153,8 @@ class LiveCandleAggregator:
         for idx, row in df.sort_index().iterrows():
             ts = idx.to_pydatetime() if hasattr(idx, "to_pydatetime") else idx
             if cutoff is not None and ts >= cutoff:
+                continue
+            if not self.in_session(ts):
                 continue
             bar = {
                 "datetime": ts,
